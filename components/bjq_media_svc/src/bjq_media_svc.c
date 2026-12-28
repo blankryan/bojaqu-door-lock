@@ -28,7 +28,9 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 
+#include "cJSON.h"
 #include "esp_camera.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -46,7 +48,15 @@ static const char *TAG = "bjq_media_svc";
 #define BJQ_MEDIA_WEBRTC_TASK_STACK 8192U
 #define BJQ_MEDIA_WEBRTC_TASK_PRIO 6U
 #define BJQ_MEDIA_WEBRTC_TASK_CORE 0
+#define BJQ_MEDIA_VIDEO_TASK_STACK 4096U
+#define BJQ_MEDIA_VIDEO_TASK_PRIO 7U
+#define BJQ_MEDIA_VIDEO_TASK_CORE 1
+#define BJQ_MEDIA_AUDIO_TASK_STACK 4096U
+#define BJQ_MEDIA_AUDIO_TASK_PRIO 11U
+#define BJQ_MEDIA_AUDIO_TASK_CORE 1
 #define BJQ_MEDIA_WEBRTC_LOOP_DELAY_MS 20U
+#define BJQ_MEDIA_VIDEO_FRAME_PERIOD_MS 100U
+#define BJQ_MEDIA_G711_FRAME_SAMPLES 160U
 #define BJQ_MEDIA_HTTP_TIMEOUT_MS 10000
 #define BJQ_MEDIA_PROMPT_PCM_SAMPLES 160U
 
@@ -58,19 +68,32 @@ typedef struct {
     bool pa_enabled;
     bool event_handler_registered;
     bool webrtc_running;
+    volatile bool peer_connected;
     volatile bool webrtc_stop_requested;
     volatile bool webrtc_idle_expired;
+    volatile bool video_task_running;
+    volatile bool audio_task_running;
 
     bjq_media_config_t config;
     char snapshot_url[BJQ_MEDIA_SNAPSHOT_URL_MAX_LEN];
     char active_session_id[BJQ_MEDIA_SESSION_ID_MAX_LEN];
     bjq_media_webrtc_state_t webrtc_state;
+    esp_peer_role_t peer_role;
     uint32_t snapshots_captured;
     uint32_t snapshots_uploaded;
+    uint32_t video_frames_sent;
+    uint32_t audio_frames_sent;
+    uint32_t audio_frames_recv;
+
+    bjq_media_ice_server_t ice_servers_storage[BJQ_MEDIA_MAX_ICE_SERVERS];
+    esp_peer_ice_server_cfg_t ice_servers_peer[BJQ_MEDIA_MAX_ICE_SERVERS];
+    uint8_t ice_server_count;
 
     SemaphoreHandle_t lock;
     esp_timer_handle_t webrtc_idle_timer;
     TaskHandle_t webrtc_task;
+    TaskHandle_t video_task;
+    TaskHandle_t audio_task;
 
     i2s_chan_handle_t i2s_tx_chan;
     i2s_chan_handle_t i2s_rx_chan;
@@ -347,6 +370,123 @@ static esp_err_t media_camera_stop_locked(void)
     return err;
 }
 
+static uint8_t media_pcm16_to_alaw(int16_t pcm_val)
+{
+    uint8_t mask = 0xD5U;
+    int32_t val = pcm_val;
+    if (val < 0) {
+        val = -val - 1;
+        mask = 0x55U;
+    }
+    if (val > 32767) {
+        val = 32767;
+    }
+
+    uint8_t aval = 0U;
+    if (val >= 256) {
+        uint8_t seg = 1U;
+        int32_t shifted = val >> 4;
+        while (seg < 7U && shifted >= 32) {
+            shifted >>= 1;
+            seg++;
+        }
+        aval = (uint8_t)((seg << 4) | ((val >> (seg + 3U)) & 0x0FU));
+    } else {
+        aval = (uint8_t)(val >> 4);
+    }
+    return (uint8_t)(aval ^ mask);
+}
+
+static int16_t media_alaw_to_pcm16(uint8_t alaw_val)
+{
+    uint8_t a = (uint8_t)(alaw_val ^ 0x55U);
+    int32_t t = (int32_t)((a & 0x0FU) << 4);
+    uint8_t seg = (uint8_t)((a & 0x70U) >> 4);
+
+    if (seg == 0U) {
+        t += 8;
+    } else if (seg == 1U) {
+        t += 0x108;
+    } else {
+        t += 0x108;
+        t <<= (seg - 1U);
+    }
+    return (int16_t)(((a & 0x80U) != 0U) ? t : -t);
+}
+
+static const char *media_normalize_candidate(const char *raw)
+{
+    if (raw == NULL) {
+        return NULL;
+    }
+    while (*raw == ' ' || *raw == '\t') {
+        raw++;
+    }
+    if (strncmp(raw, "a=candidate:", 12) == 0) {
+        return raw + 2;
+    }
+    return raw;
+}
+
+static void media_clear_ice_servers_locked(void)
+{
+    mbedtls_platform_zeroize(s_ctx.ice_servers_storage, sizeof(s_ctx.ice_servers_storage));
+    memset(s_ctx.ice_servers_peer, 0, sizeof(s_ctx.ice_servers_peer));
+    s_ctx.ice_server_count = 0U;
+}
+
+static size_t media_parse_ice_servers_json(const cJSON *root,
+                                           bjq_media_ice_server_t out_servers[BJQ_MEDIA_MAX_ICE_SERVERS])
+{
+    memset(out_servers, 0, BJQ_MEDIA_MAX_ICE_SERVERS * sizeof(bjq_media_ice_server_t));
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "ice_servers");
+    if (!cJSON_IsArray(arr)) {
+        return 0U;
+    }
+
+    size_t count = 0U;
+    int arr_len = cJSON_GetArraySize(arr);
+    for (int i = 0; i < arr_len && count < BJQ_MEDIA_MAX_ICE_SERVERS; ++i) {
+        const cJSON *item = cJSON_GetArrayItem(arr, i);
+        if (!cJSON_IsObject(item)) {
+            continue;
+        }
+
+        const char *url_str = NULL;
+        const cJSON *urls = cJSON_GetObjectItemCaseSensitive(item, "urls");
+        if (cJSON_IsString(urls) && urls->valuestring != NULL && urls->valuestring[0] != '\0') {
+            url_str = urls->valuestring;
+        } else if (cJSON_IsArray(urls) && cJSON_GetArraySize(urls) > 0) {
+            const cJSON *first = cJSON_GetArrayItem(urls, 0);
+            if (cJSON_IsString(first) && first->valuestring != NULL && first->valuestring[0] != '\0') {
+                url_str = first->valuestring;
+            }
+        } else {
+            const cJSON *url = cJSON_GetObjectItemCaseSensitive(item, "url");
+            if (cJSON_IsString(url) && url->valuestring != NULL && url->valuestring[0] != '\0') {
+                url_str = url->valuestring;
+            }
+        }
+
+        if (url_str == NULL) {
+            continue;
+        }
+
+        (void)snprintf(out_servers[count].url, sizeof(out_servers[count].url), "%s", url_str);
+        const cJSON *user = cJSON_GetObjectItemCaseSensitive(item, "username");
+        if (cJSON_IsString(user) && user->valuestring != NULL) {
+            (void)snprintf(out_servers[count].username, sizeof(out_servers[count].username), "%s", user->valuestring);
+        }
+        const cJSON *cred = cJSON_GetObjectItemCaseSensitive(item, "credential");
+        if (cJSON_IsString(cred) && cred->valuestring != NULL) {
+            (void)snprintf(out_servers[count].credential, sizeof(out_servers[count].credential), "%s",
+                           cred->valuestring);
+        }
+        count++;
+    }
+    return count;
+}
+
 static int media_webrtc_on_state(esp_peer_state_t state, void *ctx)
 {
     (void)ctx;
@@ -354,9 +494,12 @@ static int media_webrtc_on_state(esp_peer_state_t state, void *ctx)
     if (xSemaphoreTake(s_ctx.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (state == ESP_PEER_STATE_CONNECTED) {
             s_ctx.webrtc_state = BJQ_MEDIA_WEBRTC_ACTIVE;
+            s_ctx.peer_connected = true;
             media_rearm_idle_timer_locked();
             ESP_LOGI(TAG, "WebRTC peer connected (session=%s)", s_ctx.active_session_id);
-        } else if ((state == ESP_PEER_STATE_DISCONNECTED) || (state == ESP_PEER_STATE_CLOSED)) {
+        } else if ((state == ESP_PEER_STATE_DISCONNECTED) || (state == ESP_PEER_STATE_CLOSED) ||
+                   (state == ESP_PEER_STATE_CONNECT_FAILED)) {
+            s_ctx.peer_connected = false;
             s_ctx.webrtc_state = BJQ_MEDIA_WEBRTC_STOPPING;
             s_ctx.webrtc_stop_requested = true;
             ESP_LOGI(TAG, "WebRTC peer state=%d; closing session", (int)state);
@@ -379,23 +522,184 @@ static int media_webrtc_on_msg(esp_peer_msg_t *msg, void *ctx)
 
     bjq_media_webrtc_send_cb_t send_cb = NULL;
     void *send_ctx = NULL;
+    char session_id[BJQ_MEDIA_SESSION_ID_MAX_LEN] = {0};
+    esp_peer_role_t role = ESP_PEER_ROLE_CONTROLLING;
 
     if (xSemaphoreTake(s_ctx.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         send_cb = s_ctx.webrtc_send_cb;
         send_ctx = s_ctx.webrtc_send_ctx;
+        role = s_ctx.peer_role;
+        (void)snprintf(session_id, sizeof(session_id), "%s", s_ctx.active_session_id);
         xSemaphoreGive(s_ctx.lock);
     }
 
-    if (send_cb != NULL) {
-        esp_err_t err = send_cb((const char *)msg->data, (size_t)msg->size, send_ctx);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Outbound WebRTC signaling send failed: %s", esp_err_to_name(err));
-        }
-    } else {
+    if (send_cb == NULL) {
         ESP_LOGD(TAG, "Dropping outbound WebRTC signal (%d bytes): no transport callback registered", msg->size);
+        return 0;
     }
 
+    char *raw_text = (char *)malloc((size_t)msg->size + 1U);
+    if (raw_text == NULL) {
+        return 0;
+    }
+    memcpy(raw_text, msg->data, (size_t)msg->size);
+    raw_text[msg->size] = '\0';
+
+    cJSON *root = cJSON_CreateObject();
+    if (root != NULL) {
+        if (msg->type == ESP_PEER_MSG_TYPE_CANDIDATE) {
+            (void)cJSON_AddStringToObject(root, "type", "candidate");
+            (void)cJSON_AddStringToObject(root, "session_id", session_id);
+            (void)cJSON_AddStringToObject(root, "candidate", media_normalize_candidate(raw_text));
+        } else {
+            (void)cJSON_AddStringToObject(root, "type", (role == ESP_PEER_ROLE_CONTROLLING) ? "offer" : "answer");
+            (void)cJSON_AddStringToObject(root, "session_id", session_id);
+            (void)cJSON_AddStringToObject(root, "sdp", raw_text);
+        }
+
+        char *json_str = cJSON_PrintUnformatted(root);
+        if (json_str != NULL) {
+            esp_err_t err = send_cb(json_str, strlen(json_str), send_ctx);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Outbound WebRTC signaling send failed: %s", esp_err_to_name(err));
+            }
+            cJSON_free(json_str);
+        }
+        cJSON_Delete(root);
+    }
+
+    free(raw_text);
     return 0;
+}
+
+static int media_webrtc_on_audio_data(esp_peer_audio_frame_t *frame, void *ctx)
+{
+    (void)ctx;
+    if ((frame == NULL) || (frame->data == NULL) || (frame->size <= 0)) {
+        return 0;
+    }
+
+    if (!s_ctx.audio_ready || (s_ctx.codec_dev == NULL)) {
+        s_ctx.audio_frames_recv++;
+        return 0;
+    }
+
+    uint32_t sample_rate = s_ctx.config.audio_sample_rate_hz;
+    size_t repeat = (sample_rate >= 16000U) ? 2U : 1U;
+    int16_t pcm_chunk[BJQ_MEDIA_G711_FRAME_SAMPLES * 2U];
+
+    int offset = 0;
+    while (offset < frame->size && !s_ctx.webrtc_stop_requested) {
+        size_t chunk_in = (size_t)(frame->size - offset);
+        if (chunk_in > BJQ_MEDIA_G711_FRAME_SAMPLES) {
+            chunk_in = BJQ_MEDIA_G711_FRAME_SAMPLES;
+        }
+        size_t out_samples = 0U;
+        for (size_t i = 0U; i < chunk_in; ++i) {
+            int16_t sample = media_alaw_to_pcm16(frame->data[offset + (int)i]);
+            for (size_t r = 0U; r < repeat; ++r) {
+                pcm_chunk[out_samples++] = sample;
+            }
+        }
+        (void)esp_codec_dev_write(s_ctx.codec_dev, pcm_chunk, (int)(out_samples * sizeof(int16_t)));
+        offset += (int)chunk_in;
+    }
+
+    s_ctx.audio_frames_recv++;
+    return 0;
+}
+
+static void media_webrtc_video_task(void *arg)
+{
+    (void)arg;
+    uint32_t pts_ms = 0U;
+
+    while (!s_ctx.webrtc_stop_requested && !s_ctx.webrtc_idle_expired) {
+        if (!s_ctx.peer_connected || !s_ctx.camera_ready) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        esp_peer_handle_t peer = NULL;
+        if (xSemaphoreTake(s_ctx.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+            peer = s_ctx.peer_handle;
+            xSemaphoreGive(s_ctx.lock);
+        }
+        if (peer == NULL) {
+            break;
+        }
+
+        camera_fb_t *fb = esp_camera_fb_get();
+        if ((fb != NULL) && (fb->buf != NULL) && (fb->len > 0U)) {
+            esp_peer_video_frame_t vframe = {
+                .pts = pts_ms,
+                .data = fb->buf,
+                .size = (int)fb->len,
+            };
+            if (esp_peer_send_video(peer, &vframe) == ESP_PEER_ERR_NONE) {
+                s_ctx.video_frames_sent++;
+            }
+            esp_camera_fb_return(fb);
+            pts_ms += BJQ_MEDIA_VIDEO_FRAME_PERIOD_MS;
+        } else if (fb != NULL) {
+            esp_camera_fb_return(fb);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(BJQ_MEDIA_VIDEO_FRAME_PERIOD_MS));
+    }
+
+    s_ctx.video_task_running = false;
+    s_ctx.video_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void media_webrtc_audio_task(void *arg)
+{
+    (void)arg;
+    uint32_t pts_ms = 0U;
+    uint32_t sample_rate = s_ctx.config.audio_sample_rate_hz;
+    size_t decimate = (sample_rate >= 16000U) ? 2U : 1U;
+    int16_t pcm_in[BJQ_MEDIA_G711_FRAME_SAMPLES * 2U];
+    uint8_t alaw_out[BJQ_MEDIA_G711_FRAME_SAMPLES];
+
+    while (!s_ctx.webrtc_stop_requested && !s_ctx.webrtc_idle_expired) {
+        if (!s_ctx.peer_connected || !s_ctx.audio_ready || (s_ctx.codec_dev == NULL)) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        esp_peer_handle_t peer = NULL;
+        if (xSemaphoreTake(s_ctx.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+            peer = s_ctx.peer_handle;
+            xSemaphoreGive(s_ctx.lock);
+        }
+        if (peer == NULL) {
+            break;
+        }
+
+        size_t samples_to_read = BJQ_MEDIA_G711_FRAME_SAMPLES * decimate;
+        int ret = esp_codec_dev_read(s_ctx.codec_dev, pcm_in, (int)(samples_to_read * sizeof(int16_t)));
+        if (ret == ESP_CODEC_DEV_OK) {
+            for (size_t i = 0U; i < BJQ_MEDIA_G711_FRAME_SAMPLES; ++i) {
+                alaw_out[i] = media_pcm16_to_alaw(pcm_in[i * decimate]);
+            }
+            esp_peer_audio_frame_t aframe = {
+                .pts = pts_ms,
+                .data = alaw_out,
+                .size = (int)sizeof(alaw_out),
+            };
+            if (esp_peer_send_audio(peer, &aframe) == ESP_PEER_ERR_NONE) {
+                s_ctx.audio_frames_sent++;
+            }
+            pts_ms += 20U;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+
+    s_ctx.audio_task_running = false;
+    s_ctx.audio_task = NULL;
+    vTaskDelete(NULL);
 }
 
 static void media_webrtc_peer_task(void *arg)
@@ -418,6 +722,14 @@ static void media_webrtc_peer_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(BJQ_MEDIA_WEBRTC_LOOP_DELAY_MS));
     }
 
+    s_ctx.peer_connected = false;
+    s_ctx.webrtc_stop_requested = true;
+
+    /* Wait for Core 1 media capture tasks to release camera/codec/peer handles cleanly. */
+    for (int i = 0; i < 50 && (s_ctx.video_task_running || s_ctx.audio_task_running); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
     if (xSemaphoreTake(s_ctx.lock, portMAX_DELAY) == pdTRUE) {
         if (s_ctx.webrtc_idle_timer != NULL) {
             (void)esp_timer_stop(s_ctx.webrtc_idle_timer);
@@ -427,6 +739,7 @@ static void media_webrtc_peer_task(void *arg)
             (void)esp_peer_close(s_ctx.peer_handle);
             s_ctx.peer_handle = NULL;
         }
+        media_clear_ice_servers_locked();
         (void)bjq_lock_hal_set_audio_pa_enable(false);
         s_ctx.pa_enabled = false;
         (void)media_camera_stop_locked();
@@ -577,6 +890,7 @@ esp_err_t bjq_media_svc_deinit(void)
     }
 
     if (xSemaphoreTake(s_ctx.lock, portMAX_DELAY) == pdTRUE) {
+        media_clear_ice_servers_locked();
         (void)media_camera_stop_locked();
         media_audio_deinit_locked();
         if (s_ctx.webrtc_idle_timer != NULL) {
@@ -617,6 +931,10 @@ esp_err_t bjq_media_svc_get_status(bjq_media_status_t *out_status)
     out_status->webrtc_active = media_is_state_active(s_ctx.webrtc_state);
     out_status->snapshots_captured = s_ctx.snapshots_captured;
     out_status->snapshots_uploaded = s_ctx.snapshots_uploaded;
+    out_status->video_frames_sent = s_ctx.video_frames_sent;
+    out_status->audio_frames_sent = s_ctx.audio_frames_sent;
+    out_status->audio_frames_recv = s_ctx.audio_frames_recv;
+    out_status->ice_server_count = s_ctx.ice_server_count;
     (void)snprintf(out_status->active_session_id, sizeof(out_status->active_session_id), "%s", s_ctx.active_session_id);
 
     xSemaphoreGive(s_ctx.lock);
@@ -888,7 +1206,8 @@ esp_err_t bjq_media_svc_register_webrtc_send_cb(bjq_media_webrtc_send_cb_t cb, v
     return ESP_OK;
 }
 
-esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
+esp_err_t bjq_media_svc_start_webrtc_with_ice(const char *session_id, const bjq_media_ice_server_t *ice_servers,
+                                              size_t ice_server_count, bool controlling)
 {
     if (!s_ctx.initialized) {
         return ESP_ERR_INVALID_STATE;
@@ -904,16 +1223,42 @@ esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
     }
 
     s_ctx.webrtc_state = BJQ_MEDIA_WEBRTC_STARTING;
+    s_ctx.peer_connected = false;
     s_ctx.webrtc_stop_requested = false;
     s_ctx.webrtc_idle_expired = false;
+    s_ctx.peer_role = controlling ? ESP_PEER_ROLE_CONTROLLING : ESP_PEER_ROLE_CONTROLLED;
     (void)snprintf(s_ctx.active_session_id, sizeof(s_ctx.active_session_id), "%s",
-                   (session_id != NULL) ? session_id : "intercom");
+                   (session_id != NULL && session_id[0] != '\0') ? session_id : "intercom");
+
+    media_clear_ice_servers_locked();
+    if (ice_servers != NULL && ice_server_count > 0U) {
+        size_t count = (ice_server_count > BJQ_MEDIA_MAX_ICE_SERVERS) ? BJQ_MEDIA_MAX_ICE_SERVERS : ice_server_count;
+        for (size_t i = 0U; i < count; ++i) {
+            if (ice_servers[i].url[0] == '\0') {
+                continue;
+            }
+            uint8_t idx = s_ctx.ice_server_count;
+            s_ctx.ice_servers_storage[idx] = ice_servers[i];
+            s_ctx.ice_servers_storage[idx].url[BJQ_MEDIA_ICE_URL_MAX_LEN - 1U] = '\0';
+            s_ctx.ice_servers_storage[idx].username[BJQ_MEDIA_ICE_CRED_MAX_LEN - 1U] = '\0';
+            s_ctx.ice_servers_storage[idx].credential[BJQ_MEDIA_ICE_CRED_MAX_LEN - 1U] = '\0';
+            s_ctx.ice_servers_peer[idx].stun_url = s_ctx.ice_servers_storage[idx].url;
+            s_ctx.ice_servers_peer[idx].user =
+                (s_ctx.ice_servers_storage[idx].username[0] != '\0') ? s_ctx.ice_servers_storage[idx].username : NULL;
+            s_ctx.ice_servers_peer[idx].psw = (s_ctx.ice_servers_storage[idx].credential[0] != '\0')
+                                                  ? s_ctx.ice_servers_storage[idx].credential
+                                                  : NULL;
+            s_ctx.ice_server_count++;
+        }
+    }
 
     /* Attempt camera power-up; continue audio/data session even if camera absent on bench. */
     (void)media_camera_start_locked();
 
     esp_peer_cfg_t peer_cfg = {
-        .role = ESP_PEER_ROLE_CONTROLLING,
+        .server_lists = (s_ctx.ice_server_count > 0U) ? s_ctx.ice_servers_peer : NULL,
+        .server_num = s_ctx.ice_server_count,
+        .role = s_ctx.peer_role,
         .audio_dir = ESP_PEER_MEDIA_DIR_SEND_RECV,
         .audio_info =
             {
@@ -921,15 +1266,25 @@ esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
                 .sample_rate = 8000,
                 .channel = 1,
             },
+        .video_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
+        .video_info =
+            {
+                .codec = ESP_PEER_VIDEO_CODEC_MJPEG,
+                .width = 640,
+                .height = 480,
+                .fps = 10,
+            },
         .enable_data_channel = true,
         .on_state = media_webrtc_on_state,
         .on_msg = media_webrtc_on_msg,
+        .on_audio_data = media_webrtc_on_audio_data,
         .ctx = &s_ctx,
     };
 
     int peer_ret = esp_peer_open(&peer_cfg, esp_peer_get_default_impl(), &s_ctx.peer_handle);
     if ((peer_ret != ESP_PEER_ERR_NONE) || (s_ctx.peer_handle == NULL)) {
         ESP_LOGE(TAG, "esp_peer_open failed (ret=%d)", peer_ret);
+        media_clear_ice_servers_locked();
         (void)media_camera_stop_locked();
         s_ctx.webrtc_state = BJQ_MEDIA_WEBRTC_ERROR;
         s_ctx.active_session_id[0] = '\0';
@@ -942,6 +1297,7 @@ esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
         ESP_LOGE(TAG, "esp_peer_new_connection failed (ret=%d)", peer_ret);
         (void)esp_peer_close(s_ctx.peer_handle);
         s_ctx.peer_handle = NULL;
+        media_clear_ice_servers_locked();
         (void)media_camera_stop_locked();
         s_ctx.webrtc_state = BJQ_MEDIA_WEBRTC_ERROR;
         s_ctx.active_session_id[0] = '\0';
@@ -967,6 +1323,7 @@ esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
         (void)esp_peer_disconnect(s_ctx.peer_handle);
         (void)esp_peer_close(s_ctx.peer_handle);
         s_ctx.peer_handle = NULL;
+        media_clear_ice_servers_locked();
         (void)bjq_lock_hal_set_audio_pa_enable(false);
         s_ctx.pa_enabled = false;
         (void)media_camera_stop_locked();
@@ -977,9 +1334,38 @@ esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "WebRTC intercom session started (session=%s)", s_ctx.active_session_id);
+    if (s_ctx.camera_ready) {
+        s_ctx.video_task_running = true;
+        if (xTaskCreatePinnedToCore(media_webrtc_video_task, "cam_capture_task", BJQ_MEDIA_VIDEO_TASK_STACK, NULL,
+                                    BJQ_MEDIA_VIDEO_TASK_PRIO, &s_ctx.video_task,
+                                    BJQ_MEDIA_VIDEO_TASK_CORE) != pdPASS) {
+            s_ctx.video_task_running = false;
+            s_ctx.video_task = NULL;
+            ESP_LOGW(TAG, "Failed to spawn cam_capture_task; continuing audio-only");
+        }
+    }
+
+    if (s_ctx.audio_ready && (s_ctx.codec_dev != NULL)) {
+        s_ctx.audio_task_running = true;
+        if (xTaskCreatePinnedToCore(media_webrtc_audio_task, "audio_io_task", BJQ_MEDIA_AUDIO_TASK_STACK, NULL,
+                                    BJQ_MEDIA_AUDIO_TASK_PRIO, &s_ctx.audio_task,
+                                    BJQ_MEDIA_AUDIO_TASK_CORE) != pdPASS) {
+            s_ctx.audio_task_running = false;
+            s_ctx.audio_task = NULL;
+            ESP_LOGW(TAG, "Failed to spawn audio_io_task; microphone uplink disabled");
+        }
+    }
+
+    ESP_LOGI(TAG, "WebRTC intercom session started (session=%s, role=%s, ice=%u, cam=%s, audio=%s)",
+             s_ctx.active_session_id, controlling ? "controlling" : "controlled", (unsigned)s_ctx.ice_server_count,
+             s_ctx.camera_ready ? "on" : "stub", s_ctx.audio_ready ? "on" : "stub");
     xSemaphoreGive(s_ctx.lock);
     return ESP_OK;
+}
+
+esp_err_t bjq_media_svc_start_webrtc(const char *session_id)
+{
+    return bjq_media_svc_start_webrtc_with_ice(session_id, NULL, 0U, true);
 }
 
 esp_err_t bjq_media_svc_stop_webrtc(void)
@@ -1019,26 +1405,18 @@ esp_err_t bjq_media_svc_stop_webrtc(void)
     return ESP_OK;
 }
 
-esp_err_t bjq_media_svc_handle_webrtc_signal(const char *payload, size_t payload_len)
+static esp_err_t media_feed_peer_msg(esp_peer_msg_type_t msg_type, const char *text)
 {
-    if ((payload == NULL) || (payload_len == 0U)) {
+    if ((text == NULL) || (text[0] == '\0')) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!s_ctx.initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
 
-    char *copy = (char *)malloc(payload_len + 1U);
+    size_t text_len = strlen(text);
+    char *copy = (char *)malloc(text_len + 1U);
     if (copy == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    memcpy(copy, payload, payload_len);
-    copy[payload_len] = '\0';
-
-    esp_peer_msg_type_t msg_type = ESP_PEER_MSG_TYPE_SDP;
-    if ((strstr(copy, "candidate:") != NULL) && (strstr(copy, "v=0") == NULL)) {
-        msg_type = ESP_PEER_MSG_TYPE_CANDIDATE;
-    }
+    memcpy(copy, text, text_len + 1U);
 
     esp_err_t err = ESP_OK;
     if (xSemaphoreTake(s_ctx.lock, pdMS_TO_TICKS(200)) == pdTRUE) {
@@ -1048,11 +1426,11 @@ esp_err_t bjq_media_svc_handle_webrtc_signal(const char *payload, size_t payload
             esp_peer_msg_t peer_msg = {
                 .type = msg_type,
                 .data = (uint8_t *)copy,
-                .size = (int)payload_len,
+                .size = (int)text_len,
             };
             int peer_ret = esp_peer_send_msg(s_ctx.peer_handle, &peer_msg);
             if (peer_ret != ESP_PEER_ERR_NONE) {
-                ESP_LOGW(TAG, "esp_peer_send_msg failed (ret=%d)", peer_ret);
+                ESP_LOGW(TAG, "esp_peer_send_msg(type=%d) failed (ret=%d)", (int)msg_type, peer_ret);
                 err = ESP_FAIL;
             } else {
                 media_rearm_idle_timer_locked();
@@ -1064,6 +1442,159 @@ esp_err_t bjq_media_svc_handle_webrtc_signal(const char *payload, size_t payload
     }
 
     free(copy);
+    return err;
+}
+
+static esp_err_t media_feed_candidates_array(const cJSON *root)
+{
+    const cJSON *cands = cJSON_GetObjectItemCaseSensitive(root, "candidates");
+    if (!cJSON_IsArray(cands)) {
+        return ESP_OK;
+    }
+
+    esp_err_t last_err = ESP_OK;
+    int arr_len = cJSON_GetArraySize(cands);
+    for (int i = 0; i < arr_len; ++i) {
+        const cJSON *item = cJSON_GetArrayItem(cands, i);
+        const char *cand_str = NULL;
+        if (cJSON_IsString(item) && item->valuestring != NULL) {
+            cand_str = item->valuestring;
+        } else if (cJSON_IsObject(item)) {
+            const cJSON *inner = cJSON_GetObjectItemCaseSensitive(item, "candidate");
+            if (cJSON_IsString(inner) && inner->valuestring != NULL) {
+                cand_str = inner->valuestring;
+            }
+        }
+
+        const char *norm = media_normalize_candidate(cand_str);
+        if ((norm != NULL) && (norm[0] != '\0')) {
+            esp_err_t err = media_feed_peer_msg(ESP_PEER_MSG_TYPE_CANDIDATE, norm);
+            if (err != ESP_OK) {
+                last_err = err;
+            }
+        }
+    }
+    return last_err;
+}
+
+esp_err_t bjq_media_svc_handle_webrtc_signal(const char *payload, size_t payload_len)
+{
+    if ((payload == NULL) || (payload_len == 0U)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ctx.initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Skip leading whitespace to detect Bojaqu JSON signaling envelope vs legacy raw SDP/ICE. */
+    size_t start_idx = 0U;
+    while (start_idx < payload_len && (payload[start_idx] == ' ' || payload[start_idx] == '\t' ||
+                                       payload[start_idx] == '\r' || payload[start_idx] == '\n')) {
+        start_idx++;
+    }
+    if (start_idx >= payload_len) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (payload[start_idx] != '{') {
+        char *raw = (char *)malloc((payload_len - start_idx) + 1U);
+        if (raw == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        memcpy(raw, payload + start_idx, payload_len - start_idx);
+        raw[payload_len - start_idx] = '\0';
+
+        esp_peer_msg_type_t msg_type = ESP_PEER_MSG_TYPE_SDP;
+        const char *text = raw;
+        if ((strstr(raw, "candidate:") != NULL) && (strstr(raw, "v=0") == NULL)) {
+            msg_type = ESP_PEER_MSG_TYPE_CANDIDATE;
+            text = media_normalize_candidate(raw);
+        }
+        esp_err_t raw_err = media_feed_peer_msg(msg_type, text);
+        free(raw);
+        return raw_err;
+    }
+
+    cJSON *root = cJSON_ParseWithLength(payload + start_idx, payload_len - start_idx);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const cJSON *type_item = cJSON_GetObjectItemCaseSensitive(root, "type");
+    if (!cJSON_IsString(type_item) || (type_item->valuestring == NULL) || (type_item->valuestring[0] == '\0')) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const cJSON *sess_item = cJSON_GetObjectItemCaseSensitive(root, "session_id");
+    const char *session_id =
+        (cJSON_IsString(sess_item) && sess_item->valuestring != NULL) ? sess_item->valuestring : NULL;
+    esp_err_t err = ESP_OK;
+
+    if (strcmp(type_item->valuestring, "start") == 0) {
+        bjq_media_ice_server_t ice_servers[BJQ_MEDIA_MAX_ICE_SERVERS];
+        size_t ice_count = media_parse_ice_servers_json(root, ice_servers);
+        const cJSON *role_item = cJSON_GetObjectItemCaseSensitive(root, "role");
+        bool controlling = true;
+        if (cJSON_IsString(role_item) && role_item->valuestring != NULL &&
+            strcmp(role_item->valuestring, "controlled") == 0) {
+            controlling = false;
+        }
+        err = bjq_media_svc_start_webrtc_with_ice(session_id, ice_servers, ice_count, controlling);
+        mbedtls_platform_zeroize(ice_servers, sizeof(ice_servers));
+    } else if ((strcmp(type_item->valuestring, "hangup") == 0) || (strcmp(type_item->valuestring, "stop") == 0)) {
+        err = bjq_media_svc_stop_webrtc();
+    } else if (strcmp(type_item->valuestring, "offer") == 0) {
+        const cJSON *sdp = cJSON_GetObjectItemCaseSensitive(root, "sdp");
+        if (!cJSON_IsString(sdp) || (sdp->valuestring == NULL) || (sdp->valuestring[0] == '\0')) {
+            err = ESP_ERR_INVALID_ARG;
+        } else {
+            if (!bjq_media_svc_is_intercom_active()) {
+                bjq_media_ice_server_t ice_servers[BJQ_MEDIA_MAX_ICE_SERVERS];
+                size_t ice_count = media_parse_ice_servers_json(root, ice_servers);
+                err = bjq_media_svc_start_webrtc_with_ice(session_id, ice_servers, ice_count, false);
+                mbedtls_platform_zeroize(ice_servers, sizeof(ice_servers));
+            }
+            if (err == ESP_OK) {
+                err = media_feed_peer_msg(ESP_PEER_MSG_TYPE_SDP, sdp->valuestring);
+            }
+            if (err == ESP_OK) {
+                err = media_feed_candidates_array(root);
+            }
+        }
+    } else if (strcmp(type_item->valuestring, "answer") == 0) {
+        const cJSON *sdp = cJSON_GetObjectItemCaseSensitive(root, "sdp");
+        if (!cJSON_IsString(sdp) || (sdp->valuestring == NULL) || (sdp->valuestring[0] == '\0')) {
+            err = ESP_ERR_INVALID_ARG;
+        } else {
+            err = media_feed_peer_msg(ESP_PEER_MSG_TYPE_SDP, sdp->valuestring);
+            if (err == ESP_OK) {
+                err = media_feed_candidates_array(root);
+            }
+        }
+    } else if (strcmp(type_item->valuestring, "candidate") == 0) {
+        const cJSON *cand_item = cJSON_GetObjectItemCaseSensitive(root, "candidate");
+        const char *cand_str = NULL;
+        if (cJSON_IsString(cand_item) && cand_item->valuestring != NULL) {
+            cand_str = cand_item->valuestring;
+        } else if (cJSON_IsObject(cand_item)) {
+            const cJSON *inner = cJSON_GetObjectItemCaseSensitive(cand_item, "candidate");
+            if (cJSON_IsString(inner) && inner->valuestring != NULL) {
+                cand_str = inner->valuestring;
+            }
+        }
+        const char *norm = media_normalize_candidate(cand_str);
+        if ((norm == NULL) || (norm[0] == '\0')) {
+            err = ESP_ERR_INVALID_ARG;
+        } else {
+            err = media_feed_peer_msg(ESP_PEER_MSG_TYPE_CANDIDATE, norm);
+        }
+    } else {
+        err = ESP_ERR_NOT_SUPPORTED;
+    }
+
+    cJSON_Delete(root);
     return err;
 }
 

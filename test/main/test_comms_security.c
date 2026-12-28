@@ -343,3 +343,155 @@ TEST_CASE("BLE offline unlock rejects expired challenge nonce", "[comms_security
 
     mbedtls_platform_zeroize(nonce, sizeof(nonce));
 }
+
+typedef struct {
+    uint32_t call_count;
+    bjq_comms_rfid_op_t last_op;
+    char last_card_id[BJQ_COMMS_RFID_STR_MAX_LEN];
+    uint8_t last_uid[BJQ_COMMS_RFID_UID_MAX_LEN];
+    uint8_t last_uid_len;
+    uint32_t last_duration_s;
+    size_t last_card_count;
+} test_rfid_cb_capture_t;
+
+static esp_err_t test_rfid_cmd_capture_cb(const bjq_comms_rfid_cmd_t *cmd, void *user_ctx)
+{
+    test_rfid_cb_capture_t *cap = (test_rfid_cb_capture_t *)user_ctx;
+    cap->call_count++;
+    cap->last_op = cmd->op;
+    cap->last_duration_s = cmd->enroll_duration_s;
+    cap->last_card_count = cmd->card_count;
+    if (cmd->card_id[0] != '\0') {
+        strlcpy(cap->last_card_id, cmd->card_id, sizeof(cap->last_card_id));
+    } else if (cmd->cards != NULL && cmd->card_count > 0U) {
+        strlcpy(cap->last_card_id, cmd->cards[0].card_id, sizeof(cap->last_card_id));
+        memcpy(cap->last_uid, cmd->cards[0].uid, sizeof(cap->last_uid));
+        cap->last_uid_len = cmd->cards[0].uid_len;
+    }
+    return ESP_OK;
+}
+
+typedef struct {
+    uint32_t call_count;
+    bjq_comms_ota_op_t last_op;
+    char last_version[BJQ_COMMS_OTA_VERSION_MAX_LEN];
+    char last_url[BJQ_COMMS_OTA_URL_MAX_LEN];
+    bool last_urgent;
+    bool last_accept;
+} test_ota_cb_capture_t;
+
+static esp_err_t test_ota_cmd_capture_cb(const bjq_comms_ota_cmd_t *cmd, void *user_ctx)
+{
+    test_ota_cb_capture_t *cap = (test_ota_cb_capture_t *)user_ctx;
+    cap->call_count++;
+    cap->last_op = cmd->op;
+    strlcpy(cap->last_version, cmd->version, sizeof(cap->last_version));
+    strlcpy(cap->last_url, cmd->firmware_url, sizeof(cap->last_url));
+    cap->last_urgent = cmd->urgent;
+    cap->last_accept = cmd->accept;
+    return ESP_OK;
+}
+
+TEST_CASE("JSON cmd/lock parses unlock envelope rejects malformed JSON and blocks replay", "[comms_security]")
+{
+    test_start_lock_core(2000U, 2000U, 150U, 1000U);
+    init_comms_for_test(60U, 10U);
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_register_sig_verify_cb(sig_verify_accept_cb, NULL));
+    test_set_utc_epoch(TEST_VALID_EPOCH_UTC);
+
+    bjq_comms_unlock_status_t status = BJQ_COMMS_UNLOCK_OK;
+
+    const char *bad_json = "{not-json";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bjq_comms_mgr_handle_lock_cmd_json(bad_json, strlen(bad_json), &status));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_UNLOCK_ERR_INVALID_ARG, status);
+
+    const char *bad_action =
+        "{\"request_id\":\"j-bad\",\"action\":\"explode\",\"iat\":1760000000,\"exp\":1760000030,\"sig\":\"abc\"}";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bjq_comms_mgr_handle_lock_cmd_json(bad_action, strlen(bad_action), &status));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_UNLOCK_ERR_INVALID_ARG, status);
+
+    const char *valid_unlock =
+        "{\"request_id\":\"j-001\",\"action\":\"unlock\",\"actor_id\":\"usr_42\",\"duration_s\":2,"
+        "\"iat\":1760000000,\"exp\":1760000030,\"sig\":\"dGVzdA==\"}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_lock_cmd_json(valid_unlock, strlen(valid_unlock), &status));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_UNLOCK_OK, status);
+    TEST_ASSERT_TRUE(test_wait_for_state(BJQ_LOCK_STATE_UNLOCKED, 300U));
+
+    /* Replay of the exact same JSON command must be rejected. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      bjq_comms_mgr_handle_lock_cmd_json(valid_unlock, strlen(valid_unlock), &status));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_UNLOCK_ERR_REPLAY, status);
+}
+
+TEST_CASE("JSON cmd/rfid_sync dispatches enroll revoke enroll_window and atomic sync", "[comms_security]")
+{
+    init_comms_for_test(60U, 10U);
+
+    test_rfid_cb_capture_t cap = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_register_rfid_cmd_cb(test_rfid_cmd_capture_cb, &cap));
+
+    const char *enroll_json = "{\"request_id\":\"rf-1\",\"op\":\"enroll\",\"card\":{\"card_id\":\"card-a\","
+                              "\"label\":\"Alice\",\"uid_hex\":\"01:02:03:04\",\"enabled\":true}}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_rfid_sync_json(enroll_json, strlen(enroll_json)));
+    TEST_ASSERT_EQUAL_UINT32(1U, cap.call_count);
+    TEST_ASSERT_EQUAL(BJQ_COMMS_RFID_OP_ENROLL, cap.last_op);
+    TEST_ASSERT_EQUAL_STRING("card-a", cap.last_card_id);
+    TEST_ASSERT_EQUAL_UINT8(4U, cap.last_uid_len);
+    TEST_ASSERT_EQUAL_HEX8(0x01U, cap.last_uid[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x04U, cap.last_uid[3]);
+
+    const char *revoke_json = "{\"request_id\":\"rf-2\",\"op\":\"revoke\",\"card_id\":\"card-a\"}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_rfid_sync_json(revoke_json, strlen(revoke_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_RFID_OP_REVOKE, cap.last_op);
+    TEST_ASSERT_EQUAL_STRING("card-a", cap.last_card_id);
+
+    const char *win_json = "{\"request_id\":\"rf-3\",\"op\":\"start_enroll_window\",\"duration_s\":45}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_rfid_sync_json(win_json, strlen(win_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_RFID_OP_START_ENROLL_WINDOW, cap.last_op);
+    TEST_ASSERT_EQUAL_UINT32(45U, cap.last_duration_s);
+
+    const char *sync_json = "{\"request_id\":\"rf-4\",\"op\":\"sync\",\"cards\":["
+                            "{\"card_id\":\"c1\",\"uid_hex\":\"11223344\"},"
+                            "{\"card_id\":\"c2\",\"uid_hex\":\"55667788\"}]}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_rfid_sync_json(sync_json, strlen(sync_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_RFID_OP_SYNC, cap.last_op);
+    TEST_ASSERT_EQUAL_UINT32(2U, (uint32_t)cap.last_card_count);
+
+    /* Invalid hex UID length (3 bytes) must be rejected cleanly. */
+    const char *bad_uid =
+        "{\"request_id\":\"rf-5\",\"op\":\"enroll\",\"card\":{\"card_id\":\"bad\",\"uid_hex\":\"010203\"}}";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bjq_comms_mgr_handle_rfid_sync_json(bad_uid, strlen(bad_uid)));
+}
+
+TEST_CASE("JSON cmd/ota dispatches ota_available ota_confirm ota_defer and ota_check", "[comms_security]")
+{
+    init_comms_for_test(60U, 10U);
+
+    test_ota_cb_capture_t cap = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_register_ota_parsed_cb(test_ota_cmd_capture_cb, &cap));
+
+    const char *avail_json = "{\"request_id\":\"o-1\",\"type\":\"ota_available\",\"version\":\"1.3.0\",\"sec_ver\":2,"
+                             "\"firmware_url\":\"https://ota.bojaqu.example/fw-1.3.0.bin\",\"urgent\":true}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_ota_cmd_json(avail_json, strlen(avail_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_OTA_OP_AVAILABLE, cap.last_op);
+    TEST_ASSERT_EQUAL_STRING("1.3.0", cap.last_version);
+    TEST_ASSERT_EQUAL_STRING("https://ota.bojaqu.example/fw-1.3.0.bin", cap.last_url);
+    TEST_ASSERT_TRUE(cap.last_urgent);
+
+    const char *confirm_json = "{\"request_id\":\"o-2\",\"type\":\"ota_confirm\"}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_ota_cmd_json(confirm_json, strlen(confirm_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_OTA_OP_CONFIRM, cap.last_op);
+    TEST_ASSERT_TRUE(cap.last_accept);
+
+    const char *defer_json = "{\"request_id\":\"o-3\",\"type\":\"ota_defer\"}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_ota_cmd_json(defer_json, strlen(defer_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_OTA_OP_CONFIRM, cap.last_op);
+    TEST_ASSERT_FALSE(cap.last_accept);
+
+    const char *check_json = "{\"request_id\":\"o-4\",\"type\":\"ota_check\"}";
+    TEST_ASSERT_EQUAL(ESP_OK, bjq_comms_mgr_handle_ota_cmd_json(check_json, strlen(check_json)));
+    TEST_ASSERT_EQUAL(BJQ_COMMS_OTA_OP_CHECK_NOW, cap.last_op);
+
+    const char *unknown_json = "{\"request_id\":\"o-5\",\"type\":\"ota_unknown\"}";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bjq_comms_mgr_handle_ota_cmd_json(unknown_json, strlen(unknown_json)));
+}

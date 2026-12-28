@@ -48,6 +48,27 @@ extern "C" {
 /** @brief Maximum length of a BLE offline key identifier string (including NUL terminator). */
 #define BJQ_COMMS_BLE_KEY_ID_MAX_LEN (16U)
 
+/** @brief Maximum RFID card ID / label string length carried in cmd/rfid_sync payloads. */
+#define BJQ_COMMS_RFID_STR_MAX_LEN (32U)
+
+/** @brief Maximum raw UID length in bytes carried in dev RFID sync payloads. */
+#define BJQ_COMMS_RFID_UID_MAX_LEN (10U)
+
+/** @brief Length in bytes of a salted SHA-256 UID hash carried in RFID sync payloads. */
+#define BJQ_COMMS_RFID_HASH_LEN (32U)
+
+/** @brief Maximum number of cards accepted in a single cmd/rfid_sync batch payload. */
+#define BJQ_COMMS_RFID_SYNC_MAX_CARDS (64U)
+
+/** @brief Maximum OTA semantic version length carried in cmd/ota payloads. */
+#define BJQ_COMMS_OTA_VERSION_MAX_LEN (32U)
+
+/** @brief Maximum OTA firmware HTTPS URL length carried in cmd/ota payloads. */
+#define BJQ_COMMS_OTA_URL_MAX_LEN (256U)
+
+/** @brief Hex-encoded SHA-256 length carried in cmd/ota payloads (64 hex chars + NUL). */
+#define BJQ_COMMS_OTA_SHA256_HEX_LEN (65U)
+
 /**
  * @brief High-level connectivity and provisioning state of the communications manager.
  */
@@ -131,6 +152,89 @@ typedef struct {
     uint8_t auth_tag[BJQ_COMMS_BLE_TAG_LEN];   /**< HMAC-SHA256 / AEAD tag over active nonce and command. */
     size_t auth_tag_len;                       /**< Length in bytes of @ref auth_tag. */
 } bjq_comms_ble_unlock_cmd_t;
+
+/**
+ * @brief Operation selector parsed from MQTTS `.../cmd/rfid_sync`.
+ */
+typedef enum {
+    BJQ_COMMS_RFID_OP_ENROLL = 0,          /**< Enroll or update a single card record. */
+    BJQ_COMMS_RFID_OP_REVOKE,              /**< Revoke an existing card by card_id. */
+    BJQ_COMMS_RFID_OP_SYNC,                /**< Atomically replace the local credential table. */
+    BJQ_COMMS_RFID_OP_START_ENROLL_WINDOW, /**< Open or close a timed tap-to-enroll window. */
+} bjq_comms_rfid_op_t;
+
+/**
+ * @brief Parsed RFID card descriptor decoded from `.../cmd/rfid_sync` JSON.
+ */
+typedef struct {
+    char card_id[BJQ_COMMS_RFID_STR_MAX_LEN];  /**< Unique backend card identifier. */
+    char label[BJQ_COMMS_RFID_STR_MAX_LEN];    /**< Friendly label. */
+    uint8_t uid_hash[BJQ_COMMS_RFID_HASH_LEN]; /**< Optional precomputed SHA-256 UID digest. */
+    uint8_t uid[BJQ_COMMS_RFID_UID_MAX_LEN];   /**< Optional raw UID bytes (4, 7, or 10 B). */
+    uint8_t uid_len;                           /**< Valid byte count in @ref uid. */
+    uint8_t key_version;                       /**< Diversified DESFire key version. */
+    uint32_t access_flags;                     /**< Policy bitmask (bit 0 = normal unlock). */
+    int64_t valid_from_epoch;                  /**< UTC start epoch in seconds (0 = unbounded). */
+    int64_t valid_until_epoch;                 /**< UTC end epoch in seconds (0 = unbounded). */
+    bool enabled;                              /**< True when card is active. */
+    bool revoked;                              /**< True when card is revoked. */
+} bjq_comms_rfid_card_t;
+
+/**
+ * @brief Parsed command structure from `.../cmd/rfid_sync`.
+ */
+typedef struct {
+    bjq_comms_rfid_op_t op;                        /**< Requested RFID operation. */
+    char request_id[BJQ_COMMS_REQUEST_ID_MAX_LEN]; /**< Correlated command request ID. */
+    char card_id[BJQ_COMMS_RFID_STR_MAX_LEN];      /**< Target card_id for revoke op. */
+    uint32_t enroll_duration_s;                    /**< Window duration in s for enroll window op. */
+    const bjq_comms_rfid_card_t *cards;            /**< Card array for enroll (count=1) or sync. */
+    size_t card_count;                             /**< Number of entries in @ref cards. */
+} bjq_comms_rfid_cmd_t;
+
+/**
+ * @brief Operation selector parsed from MQTTS `.../cmd/ota`.
+ */
+typedef enum {
+    BJQ_COMMS_OTA_OP_AVAILABLE = 0, /**< Firmware update available notification + manifest. */
+    BJQ_COMMS_OTA_OP_CONFIRM,       /**< User confirmation or deferral of pending OTA. */
+    BJQ_COMMS_OTA_OP_CHECK_NOW,     /**< Trigger immediate manifest poll. */
+} bjq_comms_ota_op_t;
+
+/**
+ * @brief Parsed command structure from `.../cmd/ota`.
+ */
+typedef struct {
+    bjq_comms_ota_op_t op;                         /**< Requested OTA operation. */
+    char request_id[BJQ_COMMS_REQUEST_ID_MAX_LEN]; /**< Correlated command request ID. */
+    char version[BJQ_COMMS_OTA_VERSION_MAX_LEN];   /**< Target semantic version string. */
+    uint32_t sec_ver;                              /**< Monotonic security version. */
+    char firmware_url[BJQ_COMMS_OTA_URL_MAX_LEN];  /**< HTTPS firmware binary URL. */
+    char sha256_hex[BJQ_COMMS_OTA_SHA256_HEX_LEN]; /**< Expected SHA-256 hex digest. */
+    bool urgent;                                   /**< True for urgent security updates. */
+    bool auto_update;                              /**< Manifest-level auto-update hint. */
+    bool accept;                                   /**< True to install, false to defer (CONFIRM). */
+} bjq_comms_ota_cmd_t;
+
+/**
+ * @brief Callback invoked with a parsed RFID command from `.../cmd/rfid_sync`.
+ *
+ * @param[in] cmd      Parsed RFID command descriptor (valid for callback duration only).
+ * @param[in] user_ctx Caller-provided opaque context pointer.
+ *
+ * @return ESP_OK if applied successfully, non-ESP_OK error code otherwise.
+ */
+typedef esp_err_t (*bjq_comms_rfid_cmd_cb_t)(const bjq_comms_rfid_cmd_t *cmd, void *user_ctx);
+
+/**
+ * @brief Callback invoked with a parsed OTA command from `.../cmd/ota`.
+ *
+ * @param[in] cmd      Parsed OTA command descriptor (valid for callback duration only).
+ * @param[in] user_ctx Caller-provided opaque context pointer.
+ *
+ * @return ESP_OK if applied successfully, non-ESP_OK error code otherwise.
+ */
+typedef esp_err_t (*bjq_comms_ota_parsed_cb_t)(const bjq_comms_ota_cmd_t *cmd, void *user_ctx);
 
 /**
  * @brief Callback hook to cryptographically verify a remote unlock command signature.
@@ -298,6 +402,16 @@ esp_err_t bjq_comms_mgr_register_webrtc_sig_cb(bjq_comms_webrtc_sig_cb_t cb, voi
 esp_err_t bjq_comms_mgr_register_rfid_sync_cb(bjq_comms_rfid_sync_cb_t cb, void *user_ctx);
 
 /**
+ * @brief Register a typed callback for parsed `.../cmd/rfid_sync` JSON commands.
+ *
+ * @param[in] cb       Callback function (NULL to unregister).
+ * @param[in] user_ctx Opaque user context pointer passed to @p cb.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized.
+ */
+esp_err_t bjq_comms_mgr_register_rfid_cmd_cb(bjq_comms_rfid_cmd_cb_t cb, void *user_ctx);
+
+/**
  * @brief Register a callback for inbound OTA notification/confirmation commands.
  *
  * @param[in] cb       Callback function (NULL to unregister).
@@ -306,6 +420,16 @@ esp_err_t bjq_comms_mgr_register_rfid_sync_cb(bjq_comms_rfid_sync_cb_t cb, void 
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized.
  */
 esp_err_t bjq_comms_mgr_register_ota_cmd_cb(bjq_comms_ota_cmd_cb_t cb, void *user_ctx);
+
+/**
+ * @brief Register a typed callback for parsed `.../cmd/ota` JSON commands.
+ *
+ * @param[in] cb       Callback function (NULL to unregister).
+ * @param[in] user_ctx Opaque user context pointer passed to @p cb.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized.
+ */
+esp_err_t bjq_comms_mgr_register_ota_parsed_cb(bjq_comms_ota_parsed_cb_t cb, void *user_ctx);
 
 /**
  * @brief Register a cryptographic verifier hook for signed remote unlock envelopes.
@@ -335,6 +459,42 @@ esp_err_t bjq_comms_mgr_register_sig_verify_cb(bjq_comms_sig_verify_cb_t cb, voi
  */
 esp_err_t bjq_comms_mgr_handle_remote_unlock(const bjq_comms_remote_unlock_envelope_t *envelope,
                                              bjq_comms_unlock_status_t *out_status);
+
+/**
+ * @brief Parse a `.../cmd/lock` JSON payload and validate/dispatch it via bjq_comms_mgr_handle_remote_unlock().
+ *
+ * @param[in]  json_payload Raw UTF-8 JSON bytes (not required to be NUL-terminated).
+ * @param[in]  payload_len  Length of @p json_payload in bytes.
+ * @param[out] out_status   Optional detailed validation status (may be NULL).
+ *
+ * @return ESP_OK if parsed, verified, and queued to lock core; error code otherwise.
+ */
+esp_err_t bjq_comms_mgr_handle_lock_cmd_json(const char *json_payload, size_t payload_len,
+                                             bjq_comms_unlock_status_t *out_status);
+
+/**
+ * @brief Parse a `.../cmd/rfid_sync` JSON payload and dispatch it to the registered typed RFID callback.
+ *
+ * Emits an MQTT `.../ack` correlated by `request_id` when connected. Zeroizes temporary UID buffers.
+ *
+ * @param[in] json_payload Raw UTF-8 JSON bytes (not required to be NUL-terminated).
+ * @param[in] payload_len  Length of @p json_payload in bytes.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG on malformed JSON/fields, or callback error code.
+ */
+esp_err_t bjq_comms_mgr_handle_rfid_sync_json(const char *json_payload, size_t payload_len);
+
+/**
+ * @brief Parse a `.../cmd/ota` JSON payload and dispatch it to the registered typed OTA callback.
+ *
+ * Emits an MQTT `.../ack` correlated by `request_id` when connected.
+ *
+ * @param[in] json_payload Raw UTF-8 JSON bytes (not required to be NUL-terminated).
+ * @param[in] payload_len  Length of @p json_payload in bytes.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG on malformed JSON/fields, or callback error code.
+ */
+esp_err_t bjq_comms_mgr_handle_ota_cmd_json(const char *json_payload, size_t payload_len);
 
 /**
  * @brief Provision or rotate the device-scoped offline NimBLE GATT unlock key.

@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -31,6 +32,7 @@
 #include "mbedtls/platform_util.h"
 #include "psa/crypto.h"
 
+#include "cJSON.h"
 #include "mqtt_client.h"
 #include "network_provisioning/manager.h"
 #if CONFIG_BT_ENABLED
@@ -44,6 +46,7 @@
 #define BJQ_COMMS_URI_MAX_LEN (160U)
 #define BJQ_COMMS_BLE_NAME_MAX_LEN (32U)
 #define BJQ_COMMS_JSON_BUF_LEN (256U)
+#define BJQ_COMMS_MQTT_MAX_PAYLOAD_LEN (8192U)
 #define BJQ_COMMS_LOCK_CMD_TIMEOUT_MS (250U)
 #define BJQ_COMMS_MIN_VALID_EPOCH (1700000000LL)
 #define BJQ_COMMS_SNTP_SERVER "pool.ntp.org"
@@ -113,10 +116,19 @@ typedef struct {
     void *webrtc_sig_ctx;
     bjq_comms_rfid_sync_cb_t rfid_sync_cb;
     void *rfid_sync_ctx;
+    bjq_comms_rfid_cmd_cb_t rfid_cmd_cb;
+    void *rfid_cmd_ctx;
     bjq_comms_ota_cmd_cb_t ota_cmd_cb;
     void *ota_cmd_ctx;
+    bjq_comms_ota_parsed_cb_t ota_parsed_cb;
+    void *ota_parsed_ctx;
     bjq_comms_sig_verify_cb_t sig_verify_cb;
     void *sig_verify_ctx;
+
+    char *mqtt_rx_buf;
+    char mqtt_rx_topic[BJQ_COMMS_TOPIC_MAX_LEN];
+    size_t mqtt_rx_total_len;
+    size_t mqtt_rx_received_len;
 } bjq_comms_ctx_t;
 
 static bjq_comms_ctx_t s_ctx;
@@ -143,6 +155,130 @@ static bool comms_topic_equals(const char *topic, int topic_len, const char *exp
         return false;
     }
     return memcmp(topic, expected, expected_len) == 0;
+}
+
+static void comms_mqtt_rx_reset(void)
+{
+    free(s_ctx.mqtt_rx_buf);
+    s_ctx.mqtt_rx_buf = NULL;
+    s_ctx.mqtt_rx_topic[0] = '\0';
+    s_ctx.mqtt_rx_total_len = 0U;
+    s_ctx.mqtt_rx_received_len = 0U;
+}
+
+static int comms_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static esp_err_t comms_hex_to_bytes(const char *hex, uint8_t *out, size_t max_len, size_t *out_len)
+{
+    if (hex == NULL || out == NULL || out_len == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t count = 0U;
+    int high_nibble = -1;
+    for (const char *p = hex; *p != '\0'; ++p) {
+        if (*p == ':' || *p == ' ' || *p == '-') {
+            continue;
+        }
+        int nib = comms_hex_nibble(*p);
+        if (nib < 0) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (high_nibble < 0) {
+            high_nibble = nib;
+        } else {
+            if (count >= max_len) {
+                return ESP_ERR_INVALID_SIZE;
+            }
+            out[count++] = (uint8_t)((high_nibble << 4) | nib);
+            high_nibble = -1;
+        }
+    }
+
+    if (high_nibble >= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_len = count;
+    return ESP_OK;
+}
+
+static esp_err_t comms_parse_rfid_card_json(const cJSON *obj, bjq_comms_rfid_card_t *out_card)
+{
+    if (!cJSON_IsObject(obj) || out_card == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    memset(out_card, 0, sizeof(*out_card));
+    const cJSON *card_id = cJSON_GetObjectItemCaseSensitive(obj, "card_id");
+    if (!cJSON_IsString(card_id) || card_id->valuestring == NULL || card_id->valuestring[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    comms_copy_str(out_card->card_id, sizeof(out_card->card_id), card_id->valuestring);
+
+    const cJSON *label = cJSON_GetObjectItemCaseSensitive(obj, "label");
+    if (cJSON_IsString(label) && label->valuestring != NULL) {
+        comms_copy_str(out_card->label, sizeof(out_card->label), label->valuestring);
+    }
+
+    const cJSON *uid_hex = cJSON_GetObjectItemCaseSensitive(obj, "uid_hex");
+    if (cJSON_IsString(uid_hex) && uid_hex->valuestring != NULL && uid_hex->valuestring[0] != '\0') {
+        size_t uid_len = 0U;
+        esp_err_t err = comms_hex_to_bytes(uid_hex->valuestring, out_card->uid, sizeof(out_card->uid), &uid_len);
+        if (err != ESP_OK || (uid_len != 4U && uid_len != 7U && uid_len != 10U)) {
+            mbedtls_platform_zeroize(out_card, sizeof(*out_card));
+            return ESP_ERR_INVALID_ARG;
+        }
+        out_card->uid_len = (uint8_t)uid_len;
+    }
+
+    const cJSON *hash_hex = cJSON_GetObjectItemCaseSensitive(obj, "uid_hash_hex");
+    if (cJSON_IsString(hash_hex) && hash_hex->valuestring != NULL && hash_hex->valuestring[0] != '\0') {
+        size_t hash_len = 0U;
+        esp_err_t err =
+            comms_hex_to_bytes(hash_hex->valuestring, out_card->uid_hash, sizeof(out_card->uid_hash), &hash_len);
+        if (err != ESP_OK || hash_len != BJQ_COMMS_RFID_HASH_LEN) {
+            mbedtls_platform_zeroize(out_card, sizeof(*out_card));
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    const cJSON *key_ver = cJSON_GetObjectItemCaseSensitive(obj, "key_version");
+    if (cJSON_IsNumber(key_ver) && key_ver->valuedouble >= 0.0 && key_ver->valuedouble <= 255.0) {
+        out_card->key_version = (uint8_t)key_ver->valuedouble;
+    }
+
+    const cJSON *flags = cJSON_GetObjectItemCaseSensitive(obj, "access_flags");
+    out_card->access_flags = (cJSON_IsNumber(flags) && flags->valuedouble >= 0.0) ? (uint32_t)flags->valuedouble : 1U;
+
+    const cJSON *valid_from = cJSON_GetObjectItemCaseSensitive(obj, "valid_from");
+    if (cJSON_IsNumber(valid_from) && valid_from->valuedouble >= 0.0) {
+        out_card->valid_from_epoch = (int64_t)valid_from->valuedouble;
+    }
+
+    const cJSON *valid_until = cJSON_GetObjectItemCaseSensitive(obj, "valid_until");
+    if (cJSON_IsNumber(valid_until) && valid_until->valuedouble >= 0.0) {
+        out_card->valid_until_epoch = (int64_t)valid_until->valuedouble;
+    }
+
+    const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(obj, "enabled");
+    out_card->enabled = cJSON_IsBool(enabled) ? cJSON_IsTrue(enabled) : true;
+
+    const cJSON *revoked = cJSON_GetObjectItemCaseSensitive(obj, "revoked");
+    out_card->revoked = cJSON_IsBool(revoked) ? cJSON_IsTrue(revoked) : false;
+
+    return ESP_OK;
 }
 
 static bool comms_replay_contains_locked(const char *request_id)
@@ -200,6 +336,80 @@ static esp_err_t comms_mqtt_publish_raw(const char *topic, const char *payload, 
     return ESP_OK;
 }
 
+static esp_err_t comms_publish_cjson(const char *topic, cJSON *root, int qos, int retain)
+{
+    if (topic == NULL || root == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char *printed = cJSON_PrintUnformatted(root);
+    if (printed == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = comms_mqtt_publish_raw(topic, printed, strlen(printed), qos, retain);
+    cJSON_free(printed);
+    return err;
+}
+
+static void comms_dispatch_mqtt_message(const char *topic, int topic_len, const char *data, size_t data_len)
+{
+    if (topic == NULL || topic_len <= 0 || data == NULL || data_len == 0U) {
+        return;
+    }
+
+    if (comms_topic_equals(topic, topic_len, s_ctx.topic_cmd_webrtc)) {
+        bjq_comms_webrtc_sig_cb_t cb = NULL;
+        void *cb_ctx = NULL;
+        if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            cb = s_ctx.webrtc_sig_cb;
+            cb_ctx = s_ctx.webrtc_sig_ctx;
+            xSemaphoreGive(s_ctx.mutex);
+        }
+        if (cb != NULL) {
+            cb(data, data_len, cb_ctx);
+        }
+    } else if (comms_topic_equals(topic, topic_len, s_ctx.topic_cmd_rfid_sync)) {
+        bjq_comms_rfid_sync_cb_t raw_cb = NULL;
+        void *raw_ctx = NULL;
+        bjq_comms_rfid_cmd_cb_t typed_cb = NULL;
+        if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            raw_cb = s_ctx.rfid_sync_cb;
+            raw_ctx = s_ctx.rfid_sync_ctx;
+            typed_cb = s_ctx.rfid_cmd_cb;
+            xSemaphoreGive(s_ctx.mutex);
+        }
+        if (typed_cb != NULL) {
+            (void)bjq_comms_mgr_handle_rfid_sync_json(data, data_len);
+        }
+        if (raw_cb != NULL) {
+            raw_cb(data, data_len, raw_ctx);
+        }
+    } else if (comms_topic_equals(topic, topic_len, s_ctx.topic_cmd_ota)) {
+        bjq_comms_ota_cmd_cb_t raw_cb = NULL;
+        void *raw_ctx = NULL;
+        bjq_comms_ota_parsed_cb_t typed_cb = NULL;
+        if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            raw_cb = s_ctx.ota_cmd_cb;
+            raw_ctx = s_ctx.ota_cmd_ctx;
+            typed_cb = s_ctx.ota_parsed_cb;
+            xSemaphoreGive(s_ctx.mutex);
+        }
+        if (typed_cb != NULL) {
+            (void)bjq_comms_mgr_handle_ota_cmd_json(data, data_len);
+        }
+        if (raw_cb != NULL) {
+            raw_cb(data, data_len, raw_ctx);
+        }
+    } else if (comms_topic_equals(topic, topic_len, s_ctx.topic_cmd_lock)) {
+        bjq_comms_unlock_status_t unlock_st = BJQ_COMMS_UNLOCK_OK;
+        esp_err_t err = bjq_comms_mgr_handle_lock_cmd_json(data, data_len, &unlock_st);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "cmd/lock rejected (err=%s, status=%d)", esp_err_to_name(err), (int)unlock_st);
+        }
+    } else {
+        ESP_LOGD(TAG, "Ignoring unhandled MQTT topic (%d bytes)", topic_len);
+    }
+}
+
 static void comms_mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)handler_args;
@@ -229,6 +439,7 @@ static void comms_mqtt_event_handler(void *handler_args, esp_event_base_t base, 
     }
 
     case MQTT_EVENT_DISCONNECTED: {
+        comms_mqtt_rx_reset();
         if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             s_ctx.mqtt_connected = false;
             if (!s_ctx.ble_prov_active) {
@@ -241,43 +452,51 @@ static void comms_mqtt_event_handler(void *handler_args, esp_event_base_t base, 
     }
 
     case MQTT_EVENT_DATA: {
-        if (comms_topic_equals(event->topic, event->topic_len, s_ctx.topic_cmd_webrtc)) {
-            bjq_comms_webrtc_sig_cb_t cb = NULL;
-            void *cb_ctx = NULL;
-            if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                cb = s_ctx.webrtc_sig_cb;
-                cb_ctx = s_ctx.webrtc_sig_ctx;
-                xSemaphoreGive(s_ctx.mutex);
+        if (event->data == NULL || event->data_len <= 0) {
+            break;
+        }
+
+        /* Fast path: complete payload delivered in a single MQTT event. */
+        if (event->current_data_offset == 0 && event->data_len >= event->total_data_len) {
+            comms_mqtt_rx_reset();
+            comms_dispatch_mqtt_message(event->topic, event->topic_len, event->data, (size_t)event->data_len);
+            break;
+        }
+
+        /* Multi-chunk reassembly (e.g., WebRTC SDP offers/answers > 1 KB). */
+        if (event->current_data_offset == 0) {
+            comms_mqtt_rx_reset();
+            if (event->total_data_len <= 0 || (size_t)event->total_data_len > BJQ_COMMS_MQTT_MAX_PAYLOAD_LEN ||
+                event->topic == NULL || event->topic_len <= 0 ||
+                (size_t)event->topic_len >= sizeof(s_ctx.mqtt_rx_topic)) {
+                ESP_LOGW(TAG, "Dropping oversized/invalid fragmented MQTT payload (total=%d)", event->total_data_len);
+                break;
             }
-            if (cb != NULL && event->data != NULL && event->data_len > 0) {
-                cb(event->data, (size_t)event->data_len, cb_ctx);
+            s_ctx.mqtt_rx_buf = (char *)malloc((size_t)event->total_data_len + 1U);
+            if (s_ctx.mqtt_rx_buf == NULL) {
+                ESP_LOGE(TAG, "Out of memory allocating %d-byte MQTT reassembly buffer", event->total_data_len);
+                break;
             }
-        } else if (comms_topic_equals(event->topic, event->topic_len, s_ctx.topic_cmd_rfid_sync)) {
-            bjq_comms_rfid_sync_cb_t cb = NULL;
-            void *cb_ctx = NULL;
-            if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                cb = s_ctx.rfid_sync_cb;
-                cb_ctx = s_ctx.rfid_sync_ctx;
-                xSemaphoreGive(s_ctx.mutex);
-            }
-            if (cb != NULL && event->data != NULL && event->data_len > 0) {
-                cb(event->data, (size_t)event->data_len, cb_ctx);
-            }
-        } else if (comms_topic_equals(event->topic, event->topic_len, s_ctx.topic_cmd_ota)) {
-            bjq_comms_ota_cmd_cb_t cb = NULL;
-            void *cb_ctx = NULL;
-            if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                cb = s_ctx.ota_cmd_cb;
-                cb_ctx = s_ctx.ota_cmd_ctx;
-                xSemaphoreGive(s_ctx.mutex);
-            }
-            if (cb != NULL && event->data != NULL && event->data_len > 0) {
-                cb(event->data, (size_t)event->data_len, cb_ctx);
-            }
-        } else if (comms_topic_equals(event->topic, event->topic_len, s_ctx.topic_cmd_lock)) {
-            ESP_LOGI(TAG, "Received cmd/lock payload (%d bytes); JSON envelope parser stub pending", event->data_len);
-        } else {
-            ESP_LOGD(TAG, "Ignoring unhandled MQTT topic (%d bytes)", event->topic_len);
+            memcpy(s_ctx.mqtt_rx_topic, event->topic, (size_t)event->topic_len);
+            s_ctx.mqtt_rx_topic[event->topic_len] = '\0';
+            s_ctx.mqtt_rx_total_len = (size_t)event->total_data_len;
+            s_ctx.mqtt_rx_received_len = 0U;
+        }
+
+        if (s_ctx.mqtt_rx_buf == NULL || event->current_data_offset < 0 ||
+            ((size_t)event->current_data_offset + (size_t)event->data_len) > s_ctx.mqtt_rx_total_len) {
+            comms_mqtt_rx_reset();
+            break;
+        }
+
+        memcpy(s_ctx.mqtt_rx_buf + event->current_data_offset, event->data, (size_t)event->data_len);
+        s_ctx.mqtt_rx_received_len += (size_t)event->data_len;
+
+        if (s_ctx.mqtt_rx_received_len >= s_ctx.mqtt_rx_total_len) {
+            s_ctx.mqtt_rx_buf[s_ctx.mqtt_rx_total_len] = '\0';
+            comms_dispatch_mqtt_message(s_ctx.mqtt_rx_topic, (int)strlen(s_ctx.mqtt_rx_topic), s_ctx.mqtt_rx_buf,
+                                        s_ctx.mqtt_rx_total_len);
+            comms_mqtt_rx_reset();
         }
         break;
     }
@@ -454,75 +673,78 @@ static void comms_lock_event_handler(void *arg, esp_event_base_t event_base, int
         return;
     }
 
-    char payload[BJQ_COMMS_JSON_BUF_LEN];
-    int len = 0;
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
 
     switch ((bjq_lock_event_id_t)event_id) {
     case BJQ_LOCK_EVENT_STATE_CHANGED: {
         const bjq_lock_state_evt_t *evt = (const bjq_lock_state_evt_t *)event_data;
-        len = snprintf(payload, sizeof(payload),
-                       "{\"type\":\"lock_state\",\"state\":\"%s\",\"prev\":\"%s\",\"source\":\"%s\"}",
-                       bjq_lock_state_name(evt->new_state), bjq_lock_state_name(evt->prev_state),
-                       bjq_unlock_source_name(evt->source));
-        if (len > 0 && (size_t)len < sizeof(payload)) {
-            (void)bjq_comms_mgr_publish_state(payload);
-            (void)bjq_comms_mgr_publish_event(payload);
+        (void)cJSON_AddStringToObject(root, "type", "lock_state");
+        (void)cJSON_AddStringToObject(root, "state", bjq_lock_state_name(evt->new_state));
+        (void)cJSON_AddStringToObject(root, "prev", bjq_lock_state_name(evt->prev_state));
+        (void)cJSON_AddStringToObject(root, "source", bjq_unlock_source_name(evt->source));
+        if (evt->actor_id[0] != '\0') {
+            (void)cJSON_AddStringToObject(root, "actor_id", evt->actor_id);
         }
+        (void)comms_publish_cjson(s_ctx.topic_state, root, 1, 1);
+        (void)comms_publish_cjson(s_ctx.topic_events, root, 1, 0);
         break;
     }
 
     case BJQ_LOCK_EVENT_DOOR_SENSOR_CHANGED: {
         const bjq_lock_door_evt_t *evt = (const bjq_lock_door_evt_t *)event_data;
-        len = snprintf(payload, sizeof(payload), "{\"type\":\"door_sensor\",\"door_open\":%s}",
-                       evt->door_open ? "true" : "false");
-        if (len > 0 && (size_t)len < sizeof(payload)) {
-            (void)bjq_comms_mgr_publish_event(payload);
-        }
+        (void)cJSON_AddStringToObject(root, "type", "door_sensor");
+        (void)cJSON_AddBoolToObject(root, "door_open", evt->door_open);
+        (void)comms_publish_cjson(s_ctx.topic_events, root, 1, 0);
         break;
     }
 
     case BJQ_LOCK_EVENT_DOORBELL_PRESSED: {
-        len = snprintf(payload, sizeof(payload), "{\"type\":\"doorbell_pressed\"}");
-        if (len > 0 && (size_t)len < sizeof(payload)) {
-            (void)bjq_comms_mgr_publish_event(payload);
-        }
+        (void)cJSON_AddStringToObject(root, "type", "doorbell_pressed");
+        (void)comms_publish_cjson(s_ctx.topic_events, root, 1, 0);
         break;
     }
 
     case BJQ_LOCK_EVENT_TAMPER_ALERT: {
         const bjq_lock_tamper_evt_t *evt = (const bjq_lock_tamper_evt_t *)event_data;
-        len = snprintf(payload, sizeof(payload), "{\"type\":\"tamper_alert\",\"active\":%s}",
-                       evt->active ? "true" : "false");
-        if (len > 0 && (size_t)len < sizeof(payload)) {
-            (void)bjq_comms_mgr_publish_event(payload);
-        }
+        (void)cJSON_AddStringToObject(root, "type", "tamper_alert");
+        (void)cJSON_AddBoolToObject(root, "active", evt->active);
+        (void)comms_publish_cjson(s_ctx.topic_events, root, 1, 0);
         break;
     }
 
     case BJQ_LOCK_EVENT_ACCESS_RESULT: {
         const bjq_lock_access_result_evt_t *evt = (const bjq_lock_access_result_evt_t *)event_data;
-        len = snprintf(payload, sizeof(payload),
-                       "{\"type\":\"access_result\",\"granted\":%s,\"source\":\"%s\",\"fail_count\":%" PRIu8 "}",
-                       evt->granted ? "true" : "false", bjq_unlock_source_name(evt->source), evt->fail_count);
-        if (len > 0 && (size_t)len < sizeof(payload)) {
-            (void)bjq_comms_mgr_publish_event(payload);
+        (void)cJSON_AddStringToObject(root, "type", "access_result");
+        (void)cJSON_AddBoolToObject(root, "granted", evt->granted);
+        (void)cJSON_AddStringToObject(root, "source", bjq_unlock_source_name(evt->source));
+        (void)cJSON_AddNumberToObject(root, "fail_count", (double)evt->fail_count);
+        if (evt->credential_id[0] != '\0') {
+            (void)cJSON_AddStringToObject(root, "credential_id", evt->credential_id);
         }
+        (void)comms_publish_cjson(s_ctx.topic_events, root, 1, 0);
         break;
     }
 
     case BJQ_LOCK_EVENT_OTA_STATUS: {
         const bjq_lock_ota_status_evt_t *evt = (const bjq_lock_ota_status_evt_t *)event_data;
-        len = snprintf(payload, sizeof(payload), "{\"type\":\"ota_progress\",\"state\":%d,\"progress_pct\":%" PRIu8 "}",
-                       (int)evt->state, evt->progress_pct);
-        if (len > 0 && (size_t)len < sizeof(payload)) {
-            (void)bjq_comms_mgr_publish_event(payload);
+        (void)cJSON_AddStringToObject(root, "type", "ota_progress");
+        (void)cJSON_AddNumberToObject(root, "state", (double)evt->state);
+        (void)cJSON_AddNumberToObject(root, "progress_pct", (double)evt->progress_pct);
+        if (evt->target_version[0] != '\0') {
+            (void)cJSON_AddStringToObject(root, "target_version", evt->target_version);
         }
+        (void)comms_publish_cjson(s_ctx.topic_events, root, 1, 0);
         break;
     }
 
     default:
         break;
     }
+
+    cJSON_Delete(root);
 }
 
 static esp_err_t comms_init_topics(void)
@@ -650,6 +872,7 @@ esp_err_t bjq_comms_mgr_deinit(void)
         s_ctx.wifi_initialized = false;
     }
 
+    comms_mqtt_rx_reset();
     mbedtls_platform_zeroize(s_ctx.ble_offline_key, sizeof(s_ctx.ble_offline_key));
     mbedtls_platform_zeroize(s_ctx.ble_active_nonce, sizeof(s_ctx.ble_active_nonce));
     mbedtls_platform_zeroize(s_ctx.replay_cache, sizeof(s_ctx.replay_cache));
@@ -958,21 +1181,19 @@ esp_err_t bjq_comms_mgr_publish_ack(const char *request_id, const char *status, 
         return ESP_ERR_INVALID_ARG;
     }
 
-    char ack_json[BJQ_COMMS_JSON_BUF_LEN];
-    int len = 0;
-    if (reason != NULL && reason[0] != '\0') {
-        len =
-            snprintf(ack_json, sizeof(ack_json), "{\"request_id\":\"%.63s\",\"status\":\"%.31s\",\"reason\":\"%.63s\"}",
-                     request_id, status, reason);
-    } else {
-        len =
-            snprintf(ack_json, sizeof(ack_json), "{\"request_id\":\"%.63s\",\"status\":\"%.31s\"}", request_id, status);
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return ESP_ERR_NO_MEM;
     }
-    if (len <= 0 || (size_t)len >= sizeof(ack_json)) {
-        return ESP_ERR_INVALID_SIZE;
+    (void)cJSON_AddStringToObject(root, "request_id", request_id);
+    (void)cJSON_AddStringToObject(root, "status", status);
+    if (reason != NULL && reason[0] != '\0') {
+        (void)cJSON_AddStringToObject(root, "reason", reason);
     }
 
-    return comms_mqtt_publish_raw(s_ctx.topic_ack, ack_json, (size_t)len, 1, 0);
+    esp_err_t err = comms_publish_cjson(s_ctx.topic_ack, root, 1, 0);
+    cJSON_Delete(root);
+    return err;
 }
 
 esp_err_t bjq_comms_mgr_publish_webrtc_signal(const char *json_payload, size_t payload_len)
@@ -1011,6 +1232,20 @@ esp_err_t bjq_comms_mgr_register_rfid_sync_cb(bjq_comms_rfid_sync_cb_t cb, void 
     return ESP_OK;
 }
 
+esp_err_t bjq_comms_mgr_register_rfid_cmd_cb(bjq_comms_rfid_cmd_cb_t cb, void *user_ctx)
+{
+    if (!s_ctx.initialized || s_ctx.mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_ctx.rfid_cmd_cb = cb;
+    s_ctx.rfid_cmd_ctx = user_ctx;
+    xSemaphoreGive(s_ctx.mutex);
+    return ESP_OK;
+}
+
 esp_err_t bjq_comms_mgr_register_ota_cmd_cb(bjq_comms_ota_cmd_cb_t cb, void *user_ctx)
 {
     if (!s_ctx.initialized || s_ctx.mutex == NULL) {
@@ -1021,6 +1256,20 @@ esp_err_t bjq_comms_mgr_register_ota_cmd_cb(bjq_comms_ota_cmd_cb_t cb, void *use
     }
     s_ctx.ota_cmd_cb = cb;
     s_ctx.ota_cmd_ctx = user_ctx;
+    xSemaphoreGive(s_ctx.mutex);
+    return ESP_OK;
+}
+
+esp_err_t bjq_comms_mgr_register_ota_parsed_cb(bjq_comms_ota_parsed_cb_t cb, void *user_ctx)
+{
+    if (!s_ctx.initialized || s_ctx.mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_ctx.ota_parsed_cb = cb;
+    s_ctx.ota_parsed_ctx = user_ctx;
     xSemaphoreGive(s_ctx.mutex);
     return ESP_OK;
 }
@@ -1159,6 +1408,322 @@ esp_err_t bjq_comms_mgr_handle_remote_unlock(const bjq_comms_remote_unlock_envel
     ESP_LOGI(TAG, "Dispatched verified remote %s command (%s)", envelope->unlock ? "unlock" : "lock",
              envelope->request_id);
     return ESP_OK;
+}
+
+esp_err_t bjq_comms_mgr_handle_lock_cmd_json(const char *json_payload, size_t payload_len,
+                                             bjq_comms_unlock_status_t *out_status)
+{
+    if (json_payload == NULL || payload_len == 0U) {
+        if (out_status != NULL) {
+            *out_status = BJQ_COMMS_UNLOCK_ERR_INVALID_ARG;
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ctx.initialized || s_ctx.mutex == NULL) {
+        if (out_status != NULL) {
+            *out_status = BJQ_COMMS_UNLOCK_ERR_DISPATCH_FAILED;
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    cJSON *root = cJSON_ParseWithLength(json_payload, payload_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        if (out_status != NULL) {
+            *out_status = BJQ_COMMS_UNLOCK_ERR_INVALID_ARG;
+        }
+        (void)bjq_comms_mgr_publish_ack("unknown", "rejected", "malformed_json");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bjq_comms_remote_unlock_envelope_t env = {0};
+    const cJSON *req_id = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+    const cJSON *action = cJSON_GetObjectItemCaseSensitive(root, "action");
+    const cJSON *actor_id = cJSON_GetObjectItemCaseSensitive(root, "actor_id");
+    const cJSON *duration_s = cJSON_GetObjectItemCaseSensitive(root, "duration_s");
+    const cJSON *iat = cJSON_GetObjectItemCaseSensitive(root, "iat");
+    const cJSON *exp = cJSON_GetObjectItemCaseSensitive(root, "exp");
+    const cJSON *sig = cJSON_GetObjectItemCaseSensitive(root, "sig");
+
+    if (cJSON_IsString(req_id) && req_id->valuestring != NULL) {
+        comms_copy_str(env.request_id, sizeof(env.request_id), req_id->valuestring);
+    }
+
+    if (env.request_id[0] == '\0' || !cJSON_IsString(action) || action->valuestring == NULL || !cJSON_IsNumber(iat) ||
+        !cJSON_IsNumber(exp) || !cJSON_IsString(sig) || sig->valuestring == NULL || sig->valuestring[0] == '\0') {
+        const char *ack_id = (env.request_id[0] != '\0') ? env.request_id : "unknown";
+        (void)bjq_comms_mgr_publish_ack(ack_id, "rejected", "missing_fields");
+        cJSON_Delete(root);
+        if (out_status != NULL) {
+            *out_status = BJQ_COMMS_UNLOCK_ERR_INVALID_ARG;
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (strcmp(action->valuestring, "unlock") == 0) {
+        env.unlock = true;
+    } else if (strcmp(action->valuestring, "lock") == 0) {
+        env.unlock = false;
+    } else {
+        (void)bjq_comms_mgr_publish_ack(env.request_id, "rejected", "invalid_action");
+        cJSON_Delete(root);
+        if (out_status != NULL) {
+            *out_status = BJQ_COMMS_UNLOCK_ERR_INVALID_ARG;
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (cJSON_IsString(actor_id) && actor_id->valuestring != NULL) {
+        comms_copy_str(env.actor_id, sizeof(env.actor_id), actor_id->valuestring);
+    }
+    if (cJSON_IsNumber(duration_s)) {
+        if (duration_s->valuedouble < 0.0 || duration_s->valuedouble > 3600.0) {
+            (void)bjq_comms_mgr_publish_ack(env.request_id, "rejected", "invalid_duration");
+            cJSON_Delete(root);
+            if (out_status != NULL) {
+                *out_status = BJQ_COMMS_UNLOCK_ERR_INVALID_ARG;
+            }
+            return ESP_ERR_INVALID_ARG;
+        }
+        env.duration_s = (uint32_t)duration_s->valuedouble;
+    }
+
+    env.iat_utc = (int64_t)iat->valuedouble;
+    env.exp_utc = (int64_t)exp->valuedouble;
+    comms_copy_str(env.signature_b64, sizeof(env.signature_b64), sig->valuestring);
+    cJSON_Delete(root);
+
+    return bjq_comms_mgr_handle_remote_unlock(&env, out_status);
+}
+
+esp_err_t bjq_comms_mgr_handle_rfid_sync_json(const char *json_payload, size_t payload_len)
+{
+    if (json_payload == NULL || payload_len == 0U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ctx.initialized || s_ctx.mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bjq_comms_rfid_cmd_cb_t cb = NULL;
+    void *cb_ctx = NULL;
+    if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    cb = s_ctx.rfid_cmd_cb;
+    cb_ctx = s_ctx.rfid_cmd_ctx;
+    xSemaphoreGive(s_ctx.mutex);
+
+    cJSON *root = cJSON_ParseWithLength(json_payload, payload_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        (void)bjq_comms_mgr_publish_ack("unknown", "rejected", "malformed_json");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bjq_comms_rfid_cmd_t cmd = {0};
+    const cJSON *req_id = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+    if (cJSON_IsString(req_id) && req_id->valuestring != NULL) {
+        comms_copy_str(cmd.request_id, sizeof(cmd.request_id), req_id->valuestring);
+    }
+    const char *ack_id = (cmd.request_id[0] != '\0') ? cmd.request_id : "rfid_sync";
+
+    const cJSON *op = cJSON_GetObjectItemCaseSensitive(root, "op");
+    if (!cJSON_IsString(op) || op->valuestring == NULL) {
+        cJSON_Delete(root);
+        (void)bjq_comms_mgr_publish_ack(ack_id, "rejected", "missing_op");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bjq_comms_rfid_card_t single_card = {0};
+    bjq_comms_rfid_card_t *batch_cards = NULL;
+    size_t batch_alloc_count = 0U;
+    size_t batch_count = 0U;
+    esp_err_t err = ESP_OK;
+
+    if (strcmp(op->valuestring, "enroll") == 0) {
+        cmd.op = BJQ_COMMS_RFID_OP_ENROLL;
+        const cJSON *card_obj = cJSON_GetObjectItemCaseSensitive(root, "card");
+        if (card_obj == NULL) {
+            card_obj = root;
+        }
+        err = comms_parse_rfid_card_json(card_obj, &single_card);
+        if (err == ESP_OK) {
+            cmd.cards = &single_card;
+            cmd.card_count = 1U;
+        }
+    } else if (strcmp(op->valuestring, "revoke") == 0) {
+        cmd.op = BJQ_COMMS_RFID_OP_REVOKE;
+        const cJSON *card_id = cJSON_GetObjectItemCaseSensitive(root, "card_id");
+        if (!cJSON_IsString(card_id) || card_id->valuestring == NULL || card_id->valuestring[0] == '\0') {
+            err = ESP_ERR_INVALID_ARG;
+        } else {
+            comms_copy_str(cmd.card_id, sizeof(cmd.card_id), card_id->valuestring);
+        }
+    } else if (strcmp(op->valuestring, "start_enroll_window") == 0) {
+        cmd.op = BJQ_COMMS_RFID_OP_START_ENROLL_WINDOW;
+        const cJSON *dur = cJSON_GetObjectItemCaseSensitive(root, "duration_s");
+        if (cJSON_IsNumber(dur) && dur->valuedouble >= 0.0 && dur->valuedouble <= 300.0) {
+            cmd.enroll_duration_s = (uint32_t)dur->valuedouble;
+        } else {
+            cmd.enroll_duration_s = 30U;
+        }
+    } else if (strcmp(op->valuestring, "sync") == 0) {
+        cmd.op = BJQ_COMMS_RFID_OP_SYNC;
+        const cJSON *cards_arr = cJSON_GetObjectItemCaseSensitive(root, "cards");
+        if (!cJSON_IsArray(cards_arr)) {
+            err = ESP_ERR_INVALID_ARG;
+        } else {
+            int arr_len = cJSON_GetArraySize(cards_arr);
+            if (arr_len < 0 || (size_t)arr_len > BJQ_COMMS_RFID_SYNC_MAX_CARDS) {
+                err = ESP_ERR_INVALID_ARG;
+            } else if (arr_len > 0) {
+                batch_cards = (bjq_comms_rfid_card_t *)calloc((size_t)arr_len, sizeof(bjq_comms_rfid_card_t));
+                if (batch_cards == NULL) {
+                    err = ESP_ERR_NO_MEM;
+                } else {
+                    batch_alloc_count = (size_t)arr_len;
+                    for (int i = 0; i < arr_len; ++i) {
+                        const cJSON *item = cJSON_GetArrayItem(cards_arr, i);
+                        err = comms_parse_rfid_card_json(item, &batch_cards[i]);
+                        if (err != ESP_OK) {
+                            break;
+                        }
+                    }
+                    if (err == ESP_OK) {
+                        batch_count = (size_t)arr_len;
+                        cmd.cards = batch_cards;
+                        cmd.card_count = batch_count;
+                    }
+                }
+            }
+        }
+    } else {
+        err = ESP_ERR_INVALID_ARG;
+    }
+
+    if (err == ESP_OK) {
+        if (cb == NULL) {
+            err = ESP_ERR_INVALID_STATE;
+        } else {
+            err = cb(&cmd, cb_ctx);
+        }
+    }
+
+    if (err == ESP_OK) {
+        (void)bjq_comms_mgr_publish_ack(ack_id, "ok", NULL);
+    } else {
+        (void)bjq_comms_mgr_publish_ack(ack_id, "rejected", esp_err_to_name(err));
+    }
+
+    mbedtls_platform_zeroize(&single_card, sizeof(single_card));
+    if (batch_cards != NULL) {
+        mbedtls_platform_zeroize(batch_cards, batch_alloc_count * sizeof(bjq_comms_rfid_card_t));
+        free(batch_cards);
+    }
+    cJSON_Delete(root);
+    return err;
+}
+
+esp_err_t bjq_comms_mgr_handle_ota_cmd_json(const char *json_payload, size_t payload_len)
+{
+    if (json_payload == NULL || payload_len == 0U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ctx.initialized || s_ctx.mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bjq_comms_ota_parsed_cb_t cb = NULL;
+    void *cb_ctx = NULL;
+    if (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    cb = s_ctx.ota_parsed_cb;
+    cb_ctx = s_ctx.ota_parsed_ctx;
+    xSemaphoreGive(s_ctx.mutex);
+
+    cJSON *root = cJSON_ParseWithLength(json_payload, payload_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        (void)bjq_comms_mgr_publish_ack("unknown", "rejected", "malformed_json");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bjq_comms_ota_cmd_t cmd = {0};
+    const cJSON *req_id = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+    if (cJSON_IsString(req_id) && req_id->valuestring != NULL) {
+        comms_copy_str(cmd.request_id, sizeof(cmd.request_id), req_id->valuestring);
+    }
+    const char *ack_id = (cmd.request_id[0] != '\0') ? cmd.request_id : "ota_cmd";
+
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    if (!cJSON_IsString(type) || type->valuestring == NULL) {
+        cJSON_Delete(root);
+        (void)bjq_comms_mgr_publish_ack(ack_id, "rejected", "missing_type");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = ESP_OK;
+    if (strcmp(type->valuestring, "ota_available") == 0) {
+        cmd.op = BJQ_COMMS_OTA_OP_AVAILABLE;
+        const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+        const cJSON *fw_url = cJSON_GetObjectItemCaseSensitive(root, "firmware_url");
+        if (fw_url == NULL) {
+            fw_url = cJSON_GetObjectItemCaseSensitive(root, "manifest_url");
+        }
+        if (fw_url == NULL) {
+            fw_url = cJSON_GetObjectItemCaseSensitive(root, "url");
+        }
+        const cJSON *sec_ver = cJSON_GetObjectItemCaseSensitive(root, "sec_ver");
+        const cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+        const cJSON *urgent = cJSON_GetObjectItemCaseSensitive(root, "urgent");
+        const cJSON *auto_upd = cJSON_GetObjectItemCaseSensitive(root, "auto_update");
+
+        if (!cJSON_IsString(version) || version->valuestring == NULL || version->valuestring[0] == '\0' ||
+            !cJSON_IsString(fw_url) || fw_url->valuestring == NULL || fw_url->valuestring[0] == '\0') {
+            err = ESP_ERR_INVALID_ARG;
+        } else {
+            comms_copy_str(cmd.version, sizeof(cmd.version), version->valuestring);
+            comms_copy_str(cmd.firmware_url, sizeof(cmd.firmware_url), fw_url->valuestring);
+            if (cJSON_IsNumber(sec_ver) && sec_ver->valuedouble >= 0.0) {
+                cmd.sec_ver = (uint32_t)sec_ver->valuedouble;
+            }
+            if (cJSON_IsString(sha256) && sha256->valuestring != NULL) {
+                comms_copy_str(cmd.sha256_hex, sizeof(cmd.sha256_hex), sha256->valuestring);
+            }
+            cmd.urgent = cJSON_IsBool(urgent) ? cJSON_IsTrue(urgent) : false;
+            cmd.auto_update = cJSON_IsBool(auto_upd) ? cJSON_IsTrue(auto_upd) : false;
+        }
+    } else if (strcmp(type->valuestring, "ota_confirm") == 0) {
+        cmd.op = BJQ_COMMS_OTA_OP_CONFIRM;
+        const cJSON *accept = cJSON_GetObjectItemCaseSensitive(root, "accept");
+        cmd.accept = cJSON_IsBool(accept) ? cJSON_IsTrue(accept) : true;
+    } else if (strcmp(type->valuestring, "ota_defer") == 0) {
+        cmd.op = BJQ_COMMS_OTA_OP_CONFIRM;
+        cmd.accept = false;
+    } else if (strcmp(type->valuestring, "ota_check") == 0) {
+        cmd.op = BJQ_COMMS_OTA_OP_CHECK_NOW;
+    } else {
+        err = ESP_ERR_INVALID_ARG;
+    }
+
+    if (err == ESP_OK) {
+        if (cb == NULL) {
+            err = ESP_ERR_INVALID_STATE;
+        } else {
+            err = cb(&cmd, cb_ctx);
+        }
+    }
+
+    if (err == ESP_OK) {
+        (void)bjq_comms_mgr_publish_ack(ack_id, "ok", NULL);
+    } else {
+        (void)bjq_comms_mgr_publish_ack(ack_id, "rejected", esp_err_to_name(err));
+    }
+
+    cJSON_Delete(root);
+    return err;
 }
 
 esp_err_t bjq_comms_mgr_set_ble_offline_key(const char *key_id, const uint8_t *key, size_t key_len)

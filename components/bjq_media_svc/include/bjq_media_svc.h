@@ -27,6 +27,24 @@ extern "C" {
 /** @brief Maximum snapshot upload URL length (including NUL terminator). */
 #define BJQ_MEDIA_SNAPSHOT_URL_MAX_LEN 256U
 
+/** @brief Maximum number of STUN/TURN ICE servers accepted per WebRTC session. */
+#define BJQ_MEDIA_MAX_ICE_SERVERS 4U
+
+/** @brief Maximum ICE server URL string length (including NUL terminator). */
+#define BJQ_MEDIA_ICE_URL_MAX_LEN 128U
+
+/** @brief Maximum TURN username/credential string length (including NUL terminator). */
+#define BJQ_MEDIA_ICE_CRED_MAX_LEN 64U
+
+/**
+ * @brief STUN/TURN ICE server configuration passed when starting a WebRTC session.
+ */
+typedef struct {
+    char url[BJQ_MEDIA_ICE_URL_MAX_LEN];         /**< STUN/TURN URL (e.g., "stun:stun.l.google.com:19302"). */
+    char username[BJQ_MEDIA_ICE_CRED_MAX_LEN];   /**< Optional TURN username (empty for STUN). */
+    char credential[BJQ_MEDIA_ICE_CRED_MAX_LEN]; /**< Optional TURN credential (zeroized on teardown). */
+} bjq_media_ice_server_t;
+
 /**
  * @brief Local audio prompts and chimes played via ES8311 + NS4150B.
  */
@@ -93,6 +111,10 @@ typedef struct {
     bjq_media_webrtc_state_t webrtc_state;                /**< Detailed WebRTC session state. */
     uint32_t snapshots_captured;                          /**< Total JPEG snapshots captured since boot. */
     uint32_t snapshots_uploaded;                          /**< Total JPEG snapshots uploaded since boot. */
+    uint32_t video_frames_sent;                           /**< Total OV5640 MJPEG frames sent over WebRTC. */
+    uint32_t audio_frames_sent;                           /**< Total ES8311 G.711A frames sent over WebRTC. */
+    uint32_t audio_frames_recv;                           /**< Total remote G.711A frames played over ES8311. */
+    uint8_t ice_server_count;                             /**< Number of configured ICE servers for session. */
     char active_session_id[BJQ_MEDIA_SESSION_ID_MAX_LEN]; /**< Current WebRTC session ID, if active. */
 } bjq_media_status_t;
 
@@ -244,6 +266,22 @@ esp_err_t bjq_media_svc_register_webrtc_send_cb(bjq_media_webrtc_send_cb_t cb, v
 esp_err_t bjq_media_svc_start_webrtc(const char *session_id);
 
 /**
+ * @brief Start an on-demand WebRTC intercom session with explicit STUN/TURN servers and ICE role.
+ *
+ * Copies ICE server URLs and credentials into session storage (zeroized on teardown).
+ *
+ * @param[in] session_id       Optional session correlation identifier (may be NULL).
+ * @param[in] ice_servers      Optional array of STUN/TURN server descriptors (may be NULL).
+ * @param[in] ice_server_count Number of entries in @p ice_servers (capped at BJQ_MEDIA_MAX_ICE_SERVERS).
+ * @param[in] controlling      True for ICE controlling (offerer), false for controlled (answerer).
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized or already active,
+ *         or ESP_FAIL on esp_peer open error.
+ */
+esp_err_t bjq_media_svc_start_webrtc_with_ice(const char *session_id, const bjq_media_ice_server_t *ice_servers,
+                                              size_t ice_server_count, bool controlling);
+
+/**
  * @brief Gracefully stop and tear down the active WebRTC intercom session.
  *
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized.
@@ -251,14 +289,16 @@ esp_err_t bjq_media_svc_start_webrtc(const char *session_id);
 esp_err_t bjq_media_svc_stop_webrtc(void);
 
 /**
- * @brief Feed an inbound remote WebRTC signaling payload (SDP or ICE candidate) into @c esp_peer.
+ * @brief Handle an inbound WebRTC signaling message (Bojaqu JSON envelope or raw SDP/ICE string).
  *
+ * Supports Bojaqu JSON signaling commands (`start`, `offer`, `answer`, `candidate`, `hangup`/`stop`)
+ * with ICE server configuration and candidate arrays, as well as legacy raw SDP/ICE payloads.
  * Resets the idle timeout when a valid signaling payload is accepted.
  *
- * @param[in] payload     Signaling payload bytes (SDP or ICE candidate string). Must not be NULL.
+ * @param[in] payload     Signaling payload bytes (JSON envelope or raw SDP/ICE string). Must not be NULL.
  * @param[in] payload_len Payload byte length. Must be > 0.
  *
- * @return ESP_OK on success, ESP_ERR_INVALID_ARG on bad input,
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG on bad input/JSON, ESP_ERR_NOT_SUPPORTED on unknown type,
  *         ESP_ERR_INVALID_STATE if no WebRTC session is open, or ESP_FAIL on peer error.
  */
 esp_err_t bjq_media_svc_handle_webrtc_signal(const char *payload, size_t payload_len);

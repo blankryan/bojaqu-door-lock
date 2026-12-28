@@ -8,6 +8,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,6 +20,7 @@
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 #include "nvs_flash.h"
 #include "bjq_lock_hal.h"
 #include "bjq_mfrc522.h"
@@ -61,6 +64,103 @@ static void app_webrtc_recv_cb(const char *payload, size_t payload_len, void *us
     esp_err_t err = bjq_media_svc_handle_webrtc_signal(payload, payload_len);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "WebRTC signal dispatch warning: %s", esp_err_to_name(err));
+    }
+}
+
+static void app_copy_rfid_card(const bjq_comms_rfid_card_t *src, bjq_access_card_record_t *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    strlcpy(dst->card_id, src->card_id, sizeof(dst->card_id));
+    strlcpy(dst->label, src->label, sizeof(dst->label));
+    memcpy(dst->uid_hash, src->uid_hash, sizeof(dst->uid_hash));
+    memcpy(dst->uid, src->uid, sizeof(dst->uid));
+    dst->uid_len = src->uid_len;
+    dst->key_version = src->key_version;
+    dst->access_flags = src->access_flags;
+    dst->valid_from_epoch = src->valid_from_epoch;
+    dst->valid_until_epoch = src->valid_until_epoch;
+    dst->enabled = src->enabled;
+    dst->revoked = src->revoked;
+}
+
+static esp_err_t app_rfid_cmd_cb(const bjq_comms_rfid_cmd_t *cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    if (cmd == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    switch (cmd->op) {
+    case BJQ_COMMS_RFID_OP_ENROLL: {
+        if (cmd->cards == NULL || cmd->card_count < 1U) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        bjq_access_card_record_t rec = {0};
+        app_copy_rfid_card(&cmd->cards[0], &rec);
+        esp_err_t err = bjq_access_mgr_enroll_card(&rec);
+        mbedtls_platform_zeroize(&rec, sizeof(rec));
+        return err;
+    }
+
+    case BJQ_COMMS_RFID_OP_REVOKE:
+        return bjq_access_mgr_revoke_card(cmd->card_id);
+
+    case BJQ_COMMS_RFID_OP_START_ENROLL_WINDOW:
+        return bjq_access_mgr_start_enroll_window(cmd->enroll_duration_s);
+
+    case BJQ_COMMS_RFID_OP_SYNC: {
+        if (cmd->card_count == 0U) {
+            return bjq_access_mgr_sync_cards(NULL, 0U);
+        }
+        if (cmd->cards == NULL) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        bjq_access_card_record_t *records =
+            (bjq_access_card_record_t *)calloc(cmd->card_count, sizeof(bjq_access_card_record_t));
+        if (records == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        for (size_t i = 0U; i < cmd->card_count; ++i) {
+            app_copy_rfid_card(&cmd->cards[i], &records[i]);
+        }
+        esp_err_t err = bjq_access_mgr_sync_cards(records, cmd->card_count);
+        mbedtls_platform_zeroize(records, cmd->card_count * sizeof(bjq_access_card_record_t));
+        free(records);
+        return err;
+    }
+
+    default:
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+}
+
+static esp_err_t app_ota_cmd_cb(const bjq_comms_ota_cmd_t *cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    if (cmd == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    switch (cmd->op) {
+    case BJQ_COMMS_OTA_OP_AVAILABLE: {
+        bjq_ota_manifest_t manifest = {0};
+        strlcpy(manifest.version, cmd->version, sizeof(manifest.version));
+        manifest.sec_ver = cmd->sec_ver;
+        strlcpy(manifest.firmware_url, cmd->firmware_url, sizeof(manifest.firmware_url));
+        strlcpy(manifest.sha256_hex, cmd->sha256_hex, sizeof(manifest.sha256_hex));
+        manifest.urgent = cmd->urgent;
+        manifest.auto_update = cmd->auto_update;
+        return bjq_ota_svc_notify_available(&manifest);
+    }
+
+    case BJQ_COMMS_OTA_OP_CONFIRM:
+        return bjq_ota_svc_confirm_update(cmd->accept);
+
+    case BJQ_COMMS_OTA_OP_CHECK_NOW:
+        return bjq_ota_svc_check_now();
+
+    default:
+        return ESP_ERR_NOT_SUPPORTED;
     }
 }
 
@@ -148,6 +248,8 @@ void app_main(void)
     ESP_ERROR_CHECK(bjq_comms_mgr_init(NULL));
     ESP_ERROR_CHECK(bjq_media_svc_register_webrtc_send_cb(app_webrtc_send_cb, NULL));
     ESP_ERROR_CHECK(bjq_comms_mgr_register_webrtc_sig_cb(app_webrtc_recv_cb, NULL));
+    ESP_ERROR_CHECK(bjq_comms_mgr_register_rfid_cmd_cb(app_rfid_cmd_cb, NULL));
+    ESP_ERROR_CHECK(bjq_comms_mgr_register_ota_parsed_cb(app_ota_cmd_cb, NULL));
     ESP_ERROR_CHECK(bjq_comms_mgr_start());
 
     /* 5. Safety-Gated OTA Service & Post-Boot Rollback Self-Test */

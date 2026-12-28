@@ -3,6 +3,7 @@ dependencies:
   idf:
     version: ">=6.1.0,<7.0.0"
 
+  espressif/cjson: "^1.7.19"
   espressif/esp32-camera: "^2.2.0"
   espressif/esp_codec_dev: "^1.6.2"
   espressif/esp_peer: "^1.5.8"

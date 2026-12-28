@@ -6,6 +6,7 @@ idf_component_register(
         "test_comms_security.c"
         "test_ota_safety_gate.c"
         "test_access_mgr.c"
+        "test_media_webrtc.c"
     INCLUDE_DIRS
         "."
     PRIV_REQUIRES
@@ -15,8 +16,11 @@ idf_component_register(
         bjq_access_mgr
         bjq_comms_mgr
         bjq_ota_svc
+        bjq_media_svc
         nvs_flash
         esp_event
+        esp_netif
+        lwip
         esp_timer
         mbedtls
         esp_system

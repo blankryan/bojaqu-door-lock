@@ -44,6 +44,16 @@ dependencies:
     - esp32c3
     - esp32c6
     version: 27b90f5ba0256ab556ed4740051906f3a6116f9f
+  espressif/cjson:
+    component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.7.19~2
   espressif/esp32-camera:
     component_hash: 0f387314ef24dcb2b2290333c8efeb3377d5916b862efdab7d4609c7b36bb7d3
     dependencies:
@@ -135,12 +145,13 @@ direct_dependencies:
 - bjq_desfire
 - bjq_mfrc522
 - bjq_pcf8575
+- espressif/cjson
 - espressif/esp32-camera
 - espressif/esp_codec_dev
 - espressif/esp_peer
 - espressif/mqtt
 - espressif/network_provisioning
 - idf
-manifest_hash: 22a8237d0b4127ebccc66d43b6ce14d8714d3983141334f4c61b60cabb962ce5
+manifest_hash: 2d6668570c37848f5a5040e51b82d21511999541746386d58fb6e697c5646a76
 target: esp32s3
 version: 3.0.0
