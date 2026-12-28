@@ -1,0 +1,40 @@
+menu "Bojaqu Communications Manager"
+
+    config BJQ_COMMS_MQTT_BROKER_URI
+        string "Default MQTTS broker URI"
+        default "mqtts://mqtt.bojaqu.local:8883"
+        help
+            Default MQTTS broker URI used by bjq_comms_mgr when no runtime
+            override is supplied in bjq_comms_config_t.
+
+    config BJQ_COMMS_DEFAULT_DEVICE_ID
+        string "Default device identifier"
+        default "bjq-lock-dev01"
+        help
+            Fallback device identifier used for MQTT client_id and topic base
+            prefix (bojaqu/v1/locks/{device_id}/...) when not loaded from factory
+            NVS.
+
+    config BJQ_COMMS_BLE_PROV_PREFIX
+        string "BLE provisioning service name prefix"
+        default "BJQ_LOCK_"
+        help
+            Prefix prepended to the BLE network provisioning advertised name.
+
+    config BJQ_COMMS_REMOTE_UNLOCK_MAX_TTL_S
+        int "Maximum remote unlock envelope validity window (seconds)"
+        range 5 300
+        default 60
+        help
+            Maximum permitted (exp - iat) duration in seconds for signed remote
+            unlock envelopes arriving over MQTTS.
+
+    config BJQ_COMMS_BLE_NONCE_TTL_S
+        int "BLE offline unlock challenge nonce TTL (seconds)"
+        range 3 60
+        default 10
+        help
+            Lifetime in seconds for a single-use 16-byte CSPRNG challenge nonce
+            issued over the NimBLE GATT offline unlock service.
+
+endmenu

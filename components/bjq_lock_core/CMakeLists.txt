@@ -1,0 +1,14 @@
+idf_component_register(
+    SRCS
+        "src/bjq_lock_core.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        esp_event
+    PRIV_REQUIRES
+        bjq_lock_hal
+        esp_system
+        esp_timer
+        freertos
+        log
+)

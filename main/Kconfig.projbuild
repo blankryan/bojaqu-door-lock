@@ -1,0 +1,34 @@
+menu "Bojaqu Door-Lock Application Configuration"
+
+    choice BJQ_ENVIRONMENT
+        prompt "Deployment environment"
+        default BJQ_ENV_STAGING
+        help
+            Selects the target deployment environment metadata for the
+            bojaqu-door-lock application.
+
+        config BJQ_ENV_STAGING
+            bool "Staging / Development"
+            help
+                Staging environment for bench development and Wokwi simulation.
+
+        config BJQ_ENV_PRODUCTION
+            bool "Production"
+            help
+                Hardened production deployment environment.
+    endchoice
+
+    config BJQ_DEVICE_MODEL
+        string "Device hardware model identifier"
+        default "BJQ-LOCK-S3-REVA"
+        help
+            Hardware model identifier logged at boot and included in diagnostics.
+
+    config BJQ_MAIN_HEARTBEAT_INTERVAL_S
+        int "Main supervision heartbeat interval (seconds)"
+        range 1 300
+        default 10
+        help
+            Interval in seconds between system health diagnostic logs in app_main.
+
+endmenu

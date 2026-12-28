@@ -1,0 +1,32 @@
+menu "Bojaqu Lock HAL Configuration"
+
+    config BJQ_HAL_SOLENOID_MAX_ON_MS
+        int "Maximum continuous solenoid energization time (ms)"
+        default 15000
+        range 1000 15000
+        help
+            Hard safety watchdog clamp for GPIO21 lock actuator energization.
+            Protects intermittent-duty 12 V electric strike solenoids from overheating.
+
+    config BJQ_HAL_I2C_FREQ_HZ
+        int "Shared I2C0 bus frequency (Hz)"
+        default 400000
+        range 100000 400000
+        help
+            SCL clock frequency for shared I2C_NUM_0 (ES8311, PCF8575, OV5640).
+
+    config BJQ_HAL_I2C_TIMEOUT_MS
+        int "Shared I2C0 transaction timeout (ms)"
+        default 100
+        range 10 2000
+        help
+            Default transfer timeout for HAL-owned I2C transactions on I2C_NUM_0.
+
+    config BJQ_HAL_RFID_SPI_CLOCK_HZ
+        int "MFRC522 SPI2 clock frequency (Hz)"
+        default 4000000
+        range 100000 10000000
+        help
+            SPI2 clock frequency used for the NXP MFRC522 RFID reader.
+
+endmenu

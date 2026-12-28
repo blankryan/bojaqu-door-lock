@@ -1,0 +1,59 @@
+menu "Bojaqu Lock Core Configuration"
+
+    config BJQ_LOCK_AUTO_RELOCK_MS
+        int "Default auto-relock timeout (ms)"
+        default 5000
+        range 1000 15000
+        help
+            Duration after unlocking before automatically re-locking if the door is not opened.
+
+    config BJQ_LOCK_AJAR_ALARM_MS
+        int "Door ajar alarm threshold (ms)"
+        default 30000
+        range 5000 300000
+        help
+            Continuous door-open duration before transitioning to DOOR_AJAR_ALARM.
+
+    config BJQ_LOCK_DOOR_SETTLE_MS
+        int "Door closed settle debounce delay (ms)"
+        default 500
+        range 50 5000
+        help
+            Debounce settle delay after the door reed reports closed before latching LOCKED.
+
+    config BJQ_LOCK_OTA_RFID_QUIET_MS
+        int "Minimum RFID quiet period before OTA reboot (ms)"
+        default 10000
+        range 1000 60000
+        help
+            Minimum time since the last RFID tap before bjq_lock_core_is_safe_for_ota() returns true.
+
+    config BJQ_LOCK_LOCKOUT_BASE_MS
+        int "Initial RFID lockout cooldown (ms)"
+        default 30000
+        range 5000 300000
+        help
+            Base cooldown duration for LOCKOUT state after excessive invalid RFID taps.
+
+    config BJQ_LOCK_LOCKOUT_MAX_MS
+        int "Maximum escalated RFID lockout cooldown (ms)"
+        default 120000
+        range 10000 600000
+        help
+            Maximum escalated cooldown duration for repeated LOCKOUT triggers.
+
+    config BJQ_LOCK_TASK_STACK_SIZE
+        int "Lock core FSM task stack size (bytes)"
+        default 4096
+        range 2048 16384
+        help
+            Stack size for lock_core_task pinned to Core 1.
+
+    config BJQ_LOCK_TASK_PRIORITY
+        int "Lock core FSM task priority"
+        default 12
+        range 1 24
+        help
+            FreeRTOS priority for lock_core_task (highest application task priority).
+
+endmenu

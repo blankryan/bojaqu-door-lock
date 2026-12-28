@@ -1,0 +1,17 @@
+idf_component_register(
+    SRCS
+        "src/bjq_lock_hal.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_i2s
+        esp_driver_spi
+        bjq_mfrc522
+    PRIV_REQUIRES
+        bjq_pcf8575
+        esp_timer
+        freertos
+        log
+)

@@ -1,7 +1,7 @@
 # Component Enhancement Request: `bjq_mfrc522` `v0.3.0` (ISO/IEC 14443-4 ISO-DEP + Reset Hook)
 
 - **Target Repository:** `https://github.com/blankryan/bjq-esp-component.git`
-- **Tracking Issue:** [blankryan/bjq-esp-component#7](https://github.com/blankryan/bjq-esp-component/issues/7) (Open)
+- **Tracking Issue:** [blankryan/bjq-esp-component#7](https://github.com/blankryan/bjq-esp-component/issues/7) (Closed — released as `bjq_mfrc522/v0.3.0`, PRs [#10](https://github.com/blankryan/bjq-esp-component/pull/10) & [#12](https://github.com/blankryan/bjq-esp-component/pull/12))
 - **Target Component Path:** `drivers/bjq_mfrc522`
 - **Current Version:** `bjq_mfrc522/v0.2.0`
 - **Proposed Release Tag:** `bjq_mfrc522/v0.3.0`

@@ -1,0 +1,26 @@
+menu "Bojaqu OTA Service Configuration"
+
+    config BJQ_OTA_MANIFEST_URL
+        string "OTA release manifest HTTPS URL"
+        default "https://ota.bojaqu.example/door-lock/manifest.json"
+        help
+            HTTPS endpoint serving the signed JSON firmware release manifest
+            checked periodically and on MQTTS cmd/ota_available notifications.
+
+    config BJQ_OTA_CHECK_INTERVAL_S
+        int "Periodic OTA manifest check interval (seconds)"
+        range 60 604800
+        default 86400
+        help
+            Interval in seconds between automatic background manifest checks
+            (default 86400 s = 24 hours per ADR-0006).
+
+    config BJQ_OTA_SELFTEST_TIMEOUT_S
+        int "Post-boot OTA self-test timeout (seconds)"
+        range 10 300
+        default 60
+        help
+            Maximum time allowed after booting an ESP_OTA_IMG_PENDING_VERIFY
+            slot before failing self-test and triggering automatic rollback.
+
+endmenu

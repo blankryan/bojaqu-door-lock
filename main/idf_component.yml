@@ -1,21 +1,12 @@
 ## IDF Component Manager Manifest File
 dependencies:
-  ## Required IDF version
+  ## Required ESP-IDF version
   idf:
-    version: ">=4.1.0"
-  # # Put list of dependencies here
-  # # For components maintained by Espressif:
-  # component: "~1.0.0"
-  # # For 3rd party components:
-  # username/component: ">=1.0.0,<2.0.0"
-  # username2/component2:
-  #   version: "~1.0.0"
-  #   # For transient dependencies `public` flag can be set.
-  #   # `public` flag doesn't have an effect dependencies of the `main` component.
-  #   # All dependencies of `main` are public by default.
-  #   public: true
+    version: ">=6.1.0,<7.0.0"
 
-  bjq_mfrc522:
-    git: "https://github.com/blankryan/bjq-esp-component.git"
-    path: "drivers/bjq_mfrc522"
-    version: "bjq_mfrc522/v0.2.0"
+  # Component-specific external dependencies are declared in their owning
+  # local components under components/:
+  # - bjq_lock_hal: bjq_mfrc522, bjq_pcf8575
+  # - bjq_access_mgr: bjq_desfire
+  # - bjq_comms_mgr: espressif/mqtt, espressif/network_provisioning
+  # - bjq_media_svc: espressif/esp32-camera, espressif/esp_codec_dev, espressif/esp_peer

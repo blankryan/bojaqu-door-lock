@@ -1,7 +1,7 @@
 # Component Request: `bjq_pcf8575` (New Driver Component)
 
 - **Target Repository:** `https://github.com/blankryan/bjq-esp-component.git`
-- **Tracking Issue:** [blankryan/bjq-esp-component#6](https://github.com/blankryan/bjq-esp-component/issues/6) (Open)
+- **Tracking Issue:** [blankryan/bjq-esp-component#6](https://github.com/blankryan/bjq-esp-component/issues/6) (Closed — released as `bjq_pcf8575/v0.1.0`, PRs [#9](https://github.com/blankryan/bjq-esp-component/pull/9) & [#13](https://github.com/blankryan/bjq-esp-component/pull/13))
 - **Proposed Path:** `drivers/bjq_pcf8575`
 - **Proposed Release Tag:** `bjq_pcf8575/v0.1.0`
 - **Requesting Product:** `bojaqu-door-lock`

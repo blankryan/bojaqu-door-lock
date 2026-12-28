@@ -10,7 +10,9 @@
       "left": 0,
       "attrs": { "builder": "esp-idf", "flashSize": "16", "psramSize": "8", "psramType": "octal" }
     },
-    { "type": "board-mfrc522", "id": "rfid1", "top": -2.65, "left": 157.04, "attrs": {} }
+    { "type": "board-mfrc522", "id": "rfid1", "top": -2.65, "left": 157.04, "attrs": {} },
+    { "type": "wokwi-resistor", "id": "r_lock", "top": 120, "left": -95, "attrs": { "value": "220" } },
+    { "type": "wokwi-led", "id": "led_lock", "top": 80, "left": -145, "attrs": { "color": "green", "label": "GPIO21 LOCK" } }
   ],
   "connections": [
     [ "esp:TX", "$serialMonitor:RX", "", [] ],
@@ -20,7 +22,10 @@
     [ "rfid1:SCK", "esp:5", "orange", [ "h-19.2", "v-48", "h-144", "v67.2" ] ],
     [ "rfid1:SDA", "esp:6", "green", [ "h-9.6", "v-48", "h-163.2", "v96" ] ],
     [ "esp:3V3.1", "rfid1:3.3V", "red", [ "v-9.78", "h119.72", "v86.4" ] ],
-    [ "esp:GND.2", "rfid1:GND", "black", [ "v-0.18", "h23.77", "v57.6" ] ]
+    [ "esp:GND.2", "rfid1:GND", "black", [ "v-0.18", "h23.77", "v57.6" ] ],
+    [ "esp:21", "r_lock:1", "limegreen", [ "h-38", "v0" ] ],
+    [ "r_lock:2", "led_lock:A", "limegreen", [ "h-12", "v0" ] ],
+    [ "led_lock:C", "esp:GND.2", "black", [ "v45", "h180" ] ]
   ],
   "dependencies": {}
 }

@@ -1,2 +1,21 @@
-idf_component_register(SRCS "main.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(
+    SRCS
+        "main.c"
+    INCLUDE_DIRS
+        "."
+    PRIV_REQUIRES
+        bjq_lock_hal
+        bjq_lock_core
+        bjq_access_mgr
+        bjq_ota_svc
+        bjq_comms_mgr
+        bjq_media_svc
+        nvs_flash
+        esp_event
+        esp_netif
+        esp_system
+        esp_timer
+        freertos
+        heap
+        log
+)

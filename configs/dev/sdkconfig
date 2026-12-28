@@ -21,6 +21,7 @@ CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
 # CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK is not set
 CONFIG_SECURE_ROM_DL_MODE_ENABLED=y
 
-# Application-level Kconfig overrides (activate once main/Kconfig.projbuild is added):
-# CONFIG_BJQ_RFID_ALLOW_UID_FALLBACK=y
-# CONFIG_BJQ_ENV_STAGING=y
+# Application-level Kconfig overrides (dev/Wokwi UID fallback + staging environment)
+CONFIG_BJQ_RFID_ALLOW_UID_FALLBACK=y
+CONFIG_BJQ_DEV_SEED_TEST_CARD=y
+CONFIG_BJQ_ENV_STAGING=y

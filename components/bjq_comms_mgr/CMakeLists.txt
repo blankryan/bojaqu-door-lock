@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "src/bjq_comms_mgr.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        bjq_lock_core
+        esp_event
+    PRIV_REQUIRES
+        esp_wifi
+        esp_netif
+        lwip
+        mbedtls
+        esp_timer
+        esp_hw_support
+        bt
+        freertos
+        log
+)

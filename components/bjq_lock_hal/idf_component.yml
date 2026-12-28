@@ -1,0 +1,12 @@
+dependencies:
+  idf: ">=6.1.0,<7.0.0"
+
+  bjq_mfrc522:
+    git: "https://github.com/blankryan/bjq-esp-component.git"
+    path: "drivers/bjq_mfrc522"
+    version: "bjq_mfrc522/v0.3.0"
+
+  bjq_pcf8575:
+    git: "https://github.com/blankryan/bjq-esp-component.git"
+    path: "drivers/bjq_pcf8575"
+    version: "bjq_pcf8575/v0.1.0"

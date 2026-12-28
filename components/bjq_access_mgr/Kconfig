@@ -1,0 +1,77 @@
+menu "Bojaqu Access Manager Configuration"
+
+    config BJQ_RFID_ALLOW_UID_FALLBACK
+        bool "Allow ISO14443-3A UID whitelist fallback (DEV ONLY)"
+        default n
+        help
+            Enables UID-only card verification for Wokwi simulation and bench
+            development with non-DESFire ISO/IEC 14443-3A cards.
+            CRITICAL: Must remain disabled (n) in production builds (ADR-0005).
+
+    config BJQ_DEV_SEED_TEST_CARD
+        bool "Seed Wokwi dev test card UID 01:02:03:04 when store is empty (DEV ONLY)"
+        depends on BJQ_RFID_ALLOW_UID_FALLBACK
+        default n
+        help
+            Automatically enrolls a single development test card (UID 01:02:03:04,
+            card_id="dev-card-01") when NVS has 0 records so Wokwi smoke tests can
+            verify granted unlock + 5 s auto-relock alongside unauthorized card denial.
+            CRITICAL: Never enable in production builds.
+
+    config BJQ_ACCESS_MAX_CARDS
+        int "Maximum local credential records"
+        range 1 256
+        default 64
+        help
+            Maximum number of authorized RFID card records managed locally
+            and persisted in NVS.
+
+    config BJQ_ACCESS_LOCKOUT_THRESHOLD
+        int "Invalid RFID attempts before lockout"
+        range 1 20
+        default 5
+        help
+            Number of consecutive failed RFID authentication attempts within
+            the 60-second window before engaging brute-force lockout.
+
+    config BJQ_ACCESS_LOCKOUT_COOLDOWN_S
+        int "Initial RFID lockout cooldown (seconds)"
+        range 5 600
+        default 30
+        help
+            Base cooldown duration in seconds after reaching the invalid RFID
+            attempt threshold (escalates exponentially up to 120 seconds).
+
+    config BJQ_DESFIRE_APP_AID
+        hex "MIFARE DESFire Bojaqu application AID (3 bytes)"
+        range 0x000001 0xFFFFFF
+        default 0x424A51
+        help
+            3-byte DESFire Application Identifier selected during EV2/EV3
+            mutual authentication (default 0x424A51 = ASCII "BJQ").
+
+    config BJQ_DESFIRE_AUTH_KEY_NO
+        int "MIFARE DESFire AES-128 authentication key slot"
+        range 0 13
+        default 0
+        help
+            Application AES-128 key number authenticated with AuthenticateEV2First
+            using the per-card AN10922 diversified key.
+
+    config BJQ_DESFIRE_CRED_FILE_ID
+        int "MIFARE DESFire standard credential file ID"
+        range 0 31
+        default 0
+        help
+            Standard Data File ID read under CommMode.Full after EV2 mutual
+            authentication to verify the card credential identifier.
+
+    config BJQ_DESFIRE_CRED_FILE_LEN
+        int "MIFARE DESFire credential file read length (bytes)"
+        range 16 64
+        default 32
+        help
+            Number of bytes read from the DESFire standard credential file
+            under CommMode.Full (contains NUL-padded card_id string).
+
+endmenu

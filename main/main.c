@@ -6,74 +6,172 @@
 
 #include <inttypes.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/gpio.h"
-#include "driver/spi_master.h"
 #include "esp_err.h"
+#include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "nvs_flash.h"
+#include "bjq_lock_hal.h"
 #include "bjq_mfrc522.h"
+#include "bjq_lock_types.h"
+#include "bjq_lock_core.h"
+#include "bjq_access_mgr.h"
+#include "bjq_media_svc.h"
+#include "bjq_comms_mgr.h"
+#include "bjq_ota_svc.h"
 
-static const char *TAG = "bjq_mfrc522_example";
+static const char *TAG = "bjq_main";
 
-/* Adjust these GPIOs to match your board wiring. */
-#define EXAMPLE_SPI_HOST SPI2_HOST
-#define EXAMPLE_PIN_MISO GPIO_NUM_2
-#define EXAMPLE_PIN_MOSI GPIO_NUM_4
-#define EXAMPLE_PIN_SCLK GPIO_NUM_5
-#define EXAMPLE_PIN_CS GPIO_NUM_6
-
-void app_main(void)
+static esp_err_t app_init_nvs(void)
 {
-    spi_bus_config_t bus_cfg = {
-        .mosi_io_num = EXAMPLE_PIN_MOSI,
-        .miso_io_num = EXAMPLE_PIN_MISO,
-        .sclk_io_num = EXAMPLE_PIN_SCLK,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-    };
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+#if CONFIG_NVS_ENCRYPTION
+        ESP_LOGE(TAG, "Encrypted NVS init failed (%s); refusing automatic erase in production", esp_err_to_name(err));
+        return err;
+#else
+        ESP_LOGW(TAG, "NVS init returned %s; erasing and re-initializing", esp_err_to_name(err));
+        err = nvs_flash_erase();
+        if (err != ESP_OK) {
+            return err;
+        }
+        err = nvs_flash_init();
+#endif
+    }
+    return err;
+}
 
-    ESP_ERROR_CHECK(spi_bus_initialize(EXAMPLE_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
+static esp_err_t app_webrtc_send_cb(const char *payload, size_t payload_len, void *user_ctx)
+{
+    (void)user_ctx;
+    return bjq_comms_mgr_publish_webrtc_signal(payload, payload_len);
+}
 
-    bjq_mfrc522_config_t cfg = {
-        .spi_host = EXAMPLE_SPI_HOST,
-        .cs_io_num = EXAMPLE_PIN_CS,
-        .rst_io_num = GPIO_NUM_NC,
-        .spi_clock_hz = 0,
-        .timeout_ms = 0,
-    };
-
-    bjq_mfrc522_handle_t reader = NULL;
-    esp_err_t err = bjq_mfrc522_init(&cfg, &reader);
+static void app_webrtc_recv_cb(const char *payload, size_t payload_len, void *user_ctx)
+{
+    (void)user_ctx;
+    esp_err_t err = bjq_media_svc_handle_webrtc_signal(payload, payload_len);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize bjq_mfrc522: %s", esp_err_to_name(err));
-        ESP_ERROR_CHECK(spi_bus_free(EXAMPLE_SPI_HOST));
+        ESP_LOGW(TAG, "WebRTC signal dispatch warning: %s", esp_err_to_name(err));
+    }
+}
+
+static esp_err_t app_ota_selftest_cb(void *user_ctx)
+{
+    (void)user_ctx;
+
+    bjq_access_status_t access_status = {0};
+    esp_err_t err = bjq_access_mgr_get_status(&access_status);
+    if (err != ESP_OK || !access_status.initialized || !access_status.running) {
+        ESP_LOGE(TAG, "OTA self-test: access manager not healthy (err=%s)", esp_err_to_name(err));
+        return (err != ESP_OK) ? err : ESP_ERR_INVALID_STATE;
+    }
+
+    bjq_comms_status_t comms_status = {0};
+    err = bjq_comms_mgr_get_status(&comms_status);
+    if (err != ESP_OK || !comms_status.mqtt_connected) {
+        ESP_LOGE(TAG, "OTA self-test: communications manager offline (err=%s)", esp_err_to_name(err));
+        return (err != ESP_OK) ? err : ESP_ERR_INVALID_STATE;
+    }
+
+    return ESP_OK;
+}
+
+static void app_log_rfid_probe(void)
+{
+    bjq_mfrc522_handle_t reader = bjq_lock_hal_get_rfid_handle();
+    if (reader == NULL) {
+        ESP_LOGW(TAG, "MFRC522 reader handle unavailable; RFID polling running in degraded mode");
         return;
     }
 
-    uint8_t version = 0;
-    if (bjq_mfrc522_read_version(reader, &version) == ESP_OK) {
+    uint8_t version = 0U;
+    esp_err_t err = bjq_mfrc522_read_version(reader, &version);
+    if (err == ESP_OK) {
         ESP_LOGI(TAG, "MFRC522 VersionReg=0x%02X", version);
+    } else {
+        ESP_LOGW(TAG, "Failed to read MFRC522 VersionReg: %s", esp_err_to_name(err));
+    }
+}
+
+void app_main(void)
+{
+#if CONFIG_BJQ_ENV_PRODUCTION
+    const char *env_name = "prod";
+#else
+    const char *env_name = "staging";
+#endif
+
+    ESP_LOGI(TAG, "Booting Bojaqu Smart Door-Lock (model=%s, env=%s)", CONFIG_BJQ_DEVICE_MODEL, env_name);
+
+    /* 1. Storage & core ESP-IDF event/netif infrastructure */
+    ESP_ERROR_CHECK(app_init_nvs());
+
+    esp_err_t err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(err);
     }
 
-    ESP_LOGI(TAG, "Polling for ISO/IEC 14443-3A cards...");
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(err);
+    }
+
+    /* 2. Board HAL (boot-safe GPIO21 LOW, shared I2C0, PCF8575, SPI2 MFRC522) */
+    ESP_ERROR_CHECK(bjq_lock_hal_init());
+    app_log_rfid_probe();
+
+    /* 3. Core Lock FSM & Offline-First Access Control (< 1 s local access readiness) */
+    ESP_ERROR_CHECK(bjq_lock_core_init(NULL));
+    ESP_ERROR_CHECK(bjq_lock_core_start());
+
+    ESP_ERROR_CHECK(bjq_access_mgr_init(NULL));
+    ESP_ERROR_CHECK(bjq_access_mgr_start());
+
+    /* 4. Media & Comms Services (decoupled via BJQ_LOCK_EVENT + signaling hooks) */
+    ESP_ERROR_CHECK(bjq_media_svc_init(NULL));
+
+    ESP_ERROR_CHECK(bjq_comms_mgr_init(NULL));
+    ESP_ERROR_CHECK(bjq_media_svc_register_webrtc_send_cb(app_webrtc_send_cb, NULL));
+    ESP_ERROR_CHECK(bjq_comms_mgr_register_webrtc_sig_cb(app_webrtc_recv_cb, NULL));
+    ESP_ERROR_CHECK(bjq_comms_mgr_start());
+
+    /* 5. Safety-Gated OTA Service & Post-Boot Rollback Self-Test */
+    ESP_ERROR_CHECK(bjq_ota_svc_init(NULL));
+    ESP_ERROR_CHECK(bjq_ota_svc_register_selftest_cb(app_ota_selftest_cb, NULL));
+    ESP_ERROR_CHECK(bjq_ota_svc_start());
+
+    ESP_LOGI(TAG, "All door-lock services started (state=%s)", bjq_lock_state_name(bjq_lock_core_get_state()));
+
+    int64_t last_health_us = esp_timer_get_time();
+    const int64_t health_interval_us = (int64_t)CONFIG_BJQ_MAIN_HEARTBEAT_INTERVAL_S * 1000000LL;
+
     while (true) {
-        bool present = false;
-        err = bjq_mfrc522_is_new_card_present(reader, &present);
-        if (err == ESP_OK && present) {
-            bjq_mfrc522_uid_t uid = {0};
-            err = bjq_mfrc522_read_card_uid(reader, &uid);
-            if (err == ESP_OK) {
-                char uid_hex[BJQ_MFRC522_UID_HEX_STR_MIN_LEN] = {0};
-                ESP_ERROR_CHECK(bjq_mfrc522_uid_to_hex(&uid, uid_hex, sizeof(uid_hex)));
-                bjq_mfrc522_picc_type_t picc_type = bjq_mfrc522_get_picc_type(uid.sak);
-                ESP_LOGI(TAG, "Card detected: UID=%s (%u bytes) SAK=0x%02X Type=%s", uid_hex, (unsigned)uid.size,
-                         uid.sak, bjq_mfrc522_picc_type_name(picc_type));
-                (void)bjq_mfrc522_halt_card(reader);
-            } else {
-                ESP_LOGW(TAG, "Failed to read card UID: %s", esp_err_to_name(err));
+        if (bjq_ota_svc_is_pending_verify()) {
+            esp_err_t st_err = bjq_ota_svc_run_post_boot_selftest(bjq_comms_mgr_is_mqtt_connected());
+            if (st_err != ESP_OK && st_err != ESP_ERR_NOT_FINISHED) {
+                ESP_LOGE(TAG, "Post-boot OTA self-test failed: %s", esp_err_to_name(st_err));
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(100));
+
+        int64_t now_us = esp_timer_get_time();
+        if ((now_us - last_health_us) >= health_interval_us) {
+            last_health_us = now_us;
+            size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            size_t free_spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            ESP_LOGD(TAG, "Health: state=%s mqtt=%s internal_free=%u psram_free=%u",
+                     bjq_lock_state_name(bjq_lock_core_get_state()), bjq_comms_mgr_is_mqtt_connected() ? "up" : "down",
+                     (unsigned)free_internal, (unsigned)free_spiram);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

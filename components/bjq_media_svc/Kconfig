@@ -1,0 +1,61 @@
+menu "Bojaqu Media Service (bjq_media_svc)"
+
+    config BJQ_MEDIA_CAM_XCLK_FREQ_HZ
+        int "OV5640 camera XCLK frequency (Hz)"
+        range 10000000 24000000
+        default 20000000
+        help
+            Master clock (XCLK) driven to OV5640 on GPIO15. Default 20 MHz;
+            may be lowered to 16 MHz if EMI affects Wi-Fi or RFID reception.
+
+    config BJQ_MEDIA_CAM_JPEG_QUALITY
+        int "OV5640 hardware JPEG quality (lower = higher quality)"
+        range 10 63
+        default 14
+        help
+            JPEG compression quality factor passed to OV5640 hardware JPEG encoder.
+
+    config BJQ_MEDIA_CAM_FB_COUNT
+        int "Camera PSRAM frame buffer count"
+        range 1 2
+        default 2
+        help
+            Number of JPEG frame buffers allocated in Octal PSRAM (CAMERA_FB_IN_PSRAM).
+
+    config BJQ_MEDIA_AUDIO_SAMPLE_RATE_HZ
+        int "ES8311 full-duplex I2S sample rate (Hz)"
+        range 8000 48000
+        default 16000
+        help
+            Default audio sample rate for ES8311 + NS4150B voice intercom and prompts.
+
+    config BJQ_MEDIA_AUDIO_DEFAULT_VOLUME
+        int "ES8311 default speaker playback volume (0-100)"
+        range 0 100
+        default 75
+        help
+            Default output playback volume percentage configured on ES8311.
+
+    config BJQ_MEDIA_WEBRTC_IDLE_TIMEOUT_S
+        int "WebRTC intercom idle timeout (seconds)"
+        range 15 600
+        default 90
+        help
+            Automatic teardown timeout for on-demand WebRTC intercom sessions to
+            limit heat, bandwidth, and Wi-Fi contention.
+
+    config BJQ_MEDIA_SNAPSHOT_UPLOAD_URL
+        string "Default HTTPS event snapshot upload endpoint URL"
+        default ""
+        help
+            Optional default HTTPS POST endpoint for event-driven JPEG snapshots.
+            Leave empty to disable automatic uploads until configured at runtime.
+
+    config BJQ_MEDIA_ENABLE_EVENT_HOOKS
+        bool "Subscribe to BJQ_LOCK_EVENT for chimes and OTA pause"
+        default y
+        help
+            Automatically play local chimes/prompts on doorbell, access result, and
+            alarm events, and pause WebRTC sessions during OTA flash writes.
+
+endmenu

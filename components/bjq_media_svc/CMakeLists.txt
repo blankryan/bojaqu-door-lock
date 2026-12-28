@@ -1,0 +1,22 @@
+idf_component_register(
+    SRCS
+        "src/bjq_media_svc.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        bjq_lock_core
+    PRIV_REQUIRES
+        bjq_lock_hal
+        esp32-camera
+        esp_codec_dev
+        esp_peer
+        esp_http_client
+        mbedtls
+        esp_driver_i2c
+        esp_driver_i2s
+        esp_driver_ledc
+        esp_timer
+        freertos
+        heap
+        log
+)

@@ -1,0 +1,7 @@
+dependencies:
+  idf: ">=6.1.0,<7.0.0"
+
+  bjq_desfire:
+    git: "https://github.com/blankryan/bjq-esp-component.git"
+    path: "platform/bjq_desfire"
+    version: "bjq_desfire/v0.1.0"

@@ -1,8 +1,8 @@
 # Component Request: `bjq_desfire` (New Security/Protocol Component)
 
 - **Target Repository:** `https://github.com/blankryan/bjq-esp-component.git`
-- **Tracking Issue:** [blankryan/bjq-esp-component#8](https://github.com/blankryan/bjq-esp-component/issues/8) (Open)
-- **Proposed Path:** `security/bjq_desfire` (or `protocols/bjq_desfire` per repo layer taxonomy)
+- **Tracking Issue:** [blankryan/bjq-esp-component#8](https://github.com/blankryan/bjq-esp-component/issues/8) (Closed — released as `bjq_desfire/v0.1.0`, PRs [#11](https://github.com/blankryan/bjq-esp-component/pull/11) & [#14](https://github.com/blankryan/bjq-esp-component/pull/14))
+- **Published Path:** `platform/bjq_desfire` (originally proposed as `security/bjq_desfire`)
 - **Proposed Release Tag:** `bjq_desfire/v0.1.0`
 - **Requesting Product:** `bojaqu-door-lock`
 - **Date:** 2026-11-26
