@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "test_app_main.c"
+        "test_lock_fsm.c"
+        "test_solenoid_clamp.c"
+        "test_comms_security.c"
+        "test_ota_safety_gate.c"
+        "test_access_mgr.c"
+    INCLUDE_DIRS
+        "."
+    PRIV_REQUIRES
+        unity
+        bjq_lock_hal
+        bjq_lock_core
+        bjq_access_mgr
+        bjq_comms_mgr
+        bjq_ota_svc
+        nvs_flash
+        esp_event
+        esp_timer
+        mbedtls
+        esp_system
+    WHOLE_ARCHIVE
+)

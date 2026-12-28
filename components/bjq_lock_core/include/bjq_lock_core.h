@@ -59,6 +59,13 @@ esp_err_t bjq_lock_core_start(void);
 esp_err_t bjq_lock_core_stop(void);
 
 /**
+ * @brief Stop lock_core_task (if running), release timers/queues/mutexes, and unregister HAL callbacks.
+ *
+ * @return ESP_OK on success.
+ */
+esp_err_t bjq_lock_core_deinit(void);
+
+/**
  * @brief Submit a command to the lock core FSM queue.
  *
  * @param[in] cmd        Command payload. Must not be NULL.

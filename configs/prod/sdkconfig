@@ -38,7 +38,8 @@ CONFIG_NVS_ENCRYPTION=y
 # - Persistent crash dumps in 64 KB coredump partition
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
 
-# Application-level Kconfig overrides (hard-disable UID fallback + production environment)
+# Application-level Kconfig overrides (hard-disable UID fallback, test hooks + production environment)
+# CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS is not set
 # CONFIG_BJQ_RFID_ALLOW_UID_FALLBACK is not set
 # CONFIG_BJQ_DEV_SEED_TEST_CARD is not set
 CONFIG_BJQ_ENV_PRODUCTION=y

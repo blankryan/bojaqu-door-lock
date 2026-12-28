@@ -32,6 +32,7 @@ build-outputs/
 flasher_args.json # Generated in build directory
 sdkconfig.old
 /sdkconfig
+/test/sdkconfig
 !configs/*/sdkconfig
 
 # Security keys (NEVER commit Secure Boot / Flash Encryption / device keys)

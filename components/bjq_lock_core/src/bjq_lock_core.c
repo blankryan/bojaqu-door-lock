@@ -82,7 +82,11 @@ static void core_notify_task_bit(uint32_t bit)
 static void IRAM_ATTR core_ioexp_isr_cb(void *user_ctx)
 {
     (void)user_ctx;
-    core_notify_from_isr_bit(BJQ_CORE_EVT_IOEXP);
+    if (xPortInIsrContext()) {
+        core_notify_from_isr_bit(BJQ_CORE_EVT_IOEXP);
+    } else {
+        core_notify_task_bit(BJQ_CORE_EVT_IOEXP);
+    }
 }
 
 static void core_watchdog_cb(void *user_ctx)
@@ -546,6 +550,53 @@ esp_err_t bjq_lock_core_stop(void)
 
     core_stop_all_timers();
     (void)bjq_lock_hal_set_actuator(false);
+    return ESP_OK;
+}
+
+esp_err_t bjq_lock_core_deinit(void)
+{
+    if (!s_initialized) {
+        return ESP_OK;
+    }
+
+    (void)bjq_lock_core_stop();
+
+    (void)bjq_lock_hal_register_ioexp_isr_cb(NULL, NULL);
+    (void)bjq_lock_hal_register_actuator_watchdog_cb(NULL, NULL);
+
+    if (s_relock_timer != NULL) {
+        (void)esp_timer_delete(s_relock_timer);
+        s_relock_timer = NULL;
+    }
+    if (s_ajar_timer != NULL) {
+        (void)esp_timer_delete(s_ajar_timer);
+        s_ajar_timer = NULL;
+    }
+    if (s_settle_timer != NULL) {
+        (void)esp_timer_delete(s_settle_timer);
+        s_settle_timer = NULL;
+    }
+    if (s_lockout_timer != NULL) {
+        (void)esp_timer_delete(s_lockout_timer);
+        s_lockout_timer = NULL;
+    }
+    if (s_cmd_queue != NULL) {
+        vQueueDelete(s_cmd_queue);
+        s_cmd_queue = NULL;
+    }
+    if (s_state_mutex != NULL) {
+        vSemaphoreDelete(s_state_mutex);
+        s_state_mutex = NULL;
+    }
+
+    s_state = BJQ_LOCK_STATE_LOCKED;
+    s_door_open = false;
+    s_doorbell_pressed = false;
+    s_exit_pressed = false;
+    s_tamper_active = false;
+    s_lockout_escalations = 0;
+    s_last_rfid_activity_us = 0;
+    s_initialized = false;
     return ESP_OK;
 }
 

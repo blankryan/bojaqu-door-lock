@@ -29,4 +29,13 @@ menu "Bojaqu Lock HAL Configuration"
         help
             SPI2 clock frequency used for the NXP MFRC522 RFID reader.
 
+    config BJQ_HAL_ENABLE_TEST_HOOKS
+        bool "Enable HAL sensor and watchdog test hooks (TEST ONLY)"
+        default n
+        help
+            Exposes bjq_lock_hal_test_* helper APIs for Unity unit tests to inject
+            simulated PCF8575 sensor inputs (door reed, doorbell, exit button, tamper)
+            and test solenoid watchdog timeouts without physical I2C expander hardware.
+            CRITICAL: Must remain disabled (n) in production Secure Boot builds.
+
 endmenu

@@ -1,0 +1,19 @@
+menu "Bojaqu Unity Test Runner Configuration"
+
+    config BJQ_TEST_AUTORUN
+        bool "Automatically execute all Unity tests on boot"
+        default y
+        help
+            Runs every registered TEST_CASE automatically inside app_main() without
+            requiring interactive UART input (ideal for Wokwi and CI test runs).
+
+    config BJQ_TEST_ENTER_MENU_AFTER_AUTORUN
+        bool "Open interactive Unity menu after automatic test pass"
+        default n
+        help
+            Drops into unity_run_menu() after the automatic pass completes so
+            individual test tags can be re-run over the serial monitor.
+            Note: unity_run_menu() polls UART0 without yielding IDLE0; disable
+            CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0 when using interactive menu mode.
+
+endmenu

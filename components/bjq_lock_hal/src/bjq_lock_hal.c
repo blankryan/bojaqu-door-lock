@@ -22,6 +22,12 @@
 #include "bjq_lock_hal.h"
 #include "bjq_pcf8575.h"
 
+#if defined(CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS) && defined(CONFIG_SECURE_BOOT)
+#if CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS && CONFIG_SECURE_BOOT
+#error "CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS must be disabled in production Secure Boot builds"
+#endif
+#endif
+
 static const char *TAG = "bjq_lock_hal";
 
 #define BJQ_HAL_SOLENOID_HARD_MAX_MS 15000U
@@ -45,6 +51,9 @@ static void *s_ioexp_isr_ctx = NULL;
 
 static bjq_mfrc522_handle_t s_rfid_handle = NULL;
 static bool s_spi_bus_initialized = false;
+#if CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS
+static uint32_t s_test_solenoid_max_ms = 0U;
+#endif
 
 static void IRAM_ATTR hal_pcf8575_isr_handler(bjq_pcf8575_handle_t handle, void *user_ctx)
 {
@@ -79,6 +88,11 @@ static void hal_solenoid_wdt_cb(void *arg)
 static uint32_t hal_get_solenoid_max_ms(void)
 {
     uint32_t max_ms = CONFIG_BJQ_HAL_SOLENOID_MAX_ON_MS;
+#if CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS
+    if (s_test_solenoid_max_ms > 0U) {
+        max_ms = s_test_solenoid_max_ms;
+    }
+#endif
     if (max_ms > BJQ_HAL_SOLENOID_HARD_MAX_MS) {
         max_ms = BJQ_HAL_SOLENOID_HARD_MAX_MS;
     }
@@ -645,3 +659,63 @@ esp_err_t bjq_lock_hal_get_tamper_active(bool *out_tamper)
     *out_tamper = ((s_ioexp_in_state & (1U << BJQ_IOEXP_BIT_TAMPER_SW)) != 0U);
     return ESP_OK;
 }
+
+#if CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS
+esp_err_t bjq_lock_hal_test_set_inputs(bool door_open, bool doorbell_pressed, bool exit_pressed, bool tamper_active)
+{
+    if (!s_initialized || s_ioexp_mutex == NULL || s_ioexp_present) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint16_t raw = BJQ_IOEXP_IDLE_INPUTS;
+    if (door_open) {
+        raw |= (uint16_t)(1U << BJQ_IOEXP_BIT_DOOR_REED_SW);
+    } else {
+        raw &= (uint16_t)(~(1U << BJQ_IOEXP_BIT_DOOR_REED_SW));
+    }
+
+    if (doorbell_pressed) {
+        raw &= (uint16_t)(~(1U << BJQ_IOEXP_BIT_BTN_DOORBELL));
+    } else {
+        raw |= (uint16_t)(1U << BJQ_IOEXP_BIT_BTN_DOORBELL);
+    }
+
+    if (exit_pressed) {
+        raw &= (uint16_t)(~(1U << BJQ_IOEXP_BIT_BTN_EXIT));
+    } else {
+        raw |= (uint16_t)(1U << BJQ_IOEXP_BIT_BTN_EXIT);
+    }
+
+    if (tamper_active) {
+        raw |= (uint16_t)(1U << BJQ_IOEXP_BIT_TAMPER_SW);
+    } else {
+        raw &= (uint16_t)(~(1U << BJQ_IOEXP_BIT_TAMPER_SW));
+    }
+
+    if (xSemaphoreTake(s_ioexp_mutex, pdMS_TO_TICKS(CONFIG_BJQ_HAL_I2C_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_ioexp_in_state = raw;
+    xSemaphoreGive(s_ioexp_mutex);
+
+    if (s_ioexp_isr_cb != NULL) {
+        s_ioexp_isr_cb(s_ioexp_isr_ctx);
+    }
+    return ESP_OK;
+}
+
+uint32_t bjq_lock_hal_test_set_solenoid_max_ms(uint32_t max_ms)
+{
+    if (max_ms > BJQ_HAL_SOLENOID_HARD_MAX_MS) {
+        s_test_solenoid_max_ms = BJQ_HAL_SOLENOID_HARD_MAX_MS;
+    } else {
+        s_test_solenoid_max_ms = max_ms;
+    }
+    return hal_get_solenoid_max_ms();
+}
+
+uint32_t bjq_lock_hal_test_get_solenoid_max_ms(void)
+{
+    return hal_get_solenoid_max_ms();
+}
+#endif

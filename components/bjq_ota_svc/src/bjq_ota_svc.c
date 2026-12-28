@@ -64,6 +64,8 @@ static int64_t s_last_check_us = 0;
 
 static bjq_ota_selftest_cb_t s_selftest_cb = NULL;
 static void *s_selftest_ctx = NULL;
+static bjq_ota_reboot_blocker_cb_t s_reboot_blocker_cb = NULL;
+static void *s_reboot_blocker_ctx = NULL;
 
 static void copy_cstr(char *dst, size_t dst_size, const char *src)
 {
@@ -321,6 +323,8 @@ esp_err_t bjq_ota_svc_init(const bjq_ota_config_t *config)
     s_download_requested = false;
     s_selftest_cb = NULL;
     s_selftest_ctx = NULL;
+    s_reboot_blocker_cb = NULL;
+    s_reboot_blocker_ctx = NULL;
     s_boot_time_us = esp_timer_get_time();
     s_last_check_us = s_boot_time_us;
 
@@ -361,6 +365,8 @@ esp_err_t bjq_ota_svc_deinit(void)
         s_initialized = false;
         s_selftest_cb = NULL;
         s_selftest_ctx = NULL;
+        s_reboot_blocker_cb = NULL;
+        s_reboot_blocker_ctx = NULL;
         xSemaphoreGive(s_mutex);
         vSemaphoreDelete(s_mutex);
         s_mutex = NULL;
@@ -496,6 +502,19 @@ esp_err_t bjq_ota_svc_register_selftest_cb(bjq_ota_selftest_cb_t cb, void *user_
     return ESP_OK;
 }
 
+esp_err_t bjq_ota_svc_register_reboot_blocker_cb(bjq_ota_reboot_blocker_cb_t cb, void *user_ctx)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_reboot_blocker_cb = cb;
+    s_reboot_blocker_ctx = user_ctx;
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
+}
+
 esp_err_t bjq_ota_svc_run_post_boot_selftest(bool network_ready)
 {
     if (!s_initialized) {
@@ -597,5 +616,21 @@ bool bjq_ota_svc_is_pending_verify(void)
 
 bool bjq_ota_svc_is_safe_to_reboot(void)
 {
-    return bjq_lock_core_is_safe_for_ota();
+    if (!bjq_lock_core_is_safe_for_ota()) {
+        return false;
+    }
+
+    bjq_ota_reboot_blocker_cb_t blocker_cb = NULL;
+    void *blocker_ctx = NULL;
+    if (s_initialized && s_mutex != NULL) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        blocker_cb = s_reboot_blocker_cb;
+        blocker_ctx = s_reboot_blocker_ctx;
+        xSemaphoreGive(s_mutex);
+    }
+
+    if (blocker_cb != NULL && blocker_cb(blocker_ctx)) {
+        return false;
+    }
+    return true;
 }

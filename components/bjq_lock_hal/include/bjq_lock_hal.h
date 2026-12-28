@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "sdkconfig.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
@@ -327,6 +328,40 @@ esp_err_t bjq_lock_hal_get_exit_button_pressed(bool *out_pressed);
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if @p out_tamper is NULL.
  */
 esp_err_t bjq_lock_hal_get_tamper_active(bool *out_tamper);
+
+#if CONFIG_BJQ_HAL_ENABLE_TEST_HOOKS
+/**
+ * @brief Inject simulated PCF8575 Port 1 sensor levels and fire the registered IOEXP ISR callback (TEST ONLY).
+ *
+ * Only operates when no physical PCF8575 hardware is attached (`!bjq_lock_hal_is_ioexp_present()`).
+ *
+ * @param[in] door_open        Simulated door reed state (true = open, false = closed).
+ * @param[in] doorbell_pressed Simulated doorbell button state (true = pressed).
+ * @param[in] exit_pressed     Simulated indoor exit button state (true = pressed).
+ * @param[in] tamper_active    Simulated enclosure tamper switch state (true = open/tampered).
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if HAL is not initialized or real PCF8575 is present.
+ */
+esp_err_t bjq_lock_hal_test_set_inputs(bool door_open, bool doorbell_pressed, bool exit_pressed, bool tamper_active);
+
+/**
+ * @brief Override the HAL solenoid watchdog timeout for unit tests while still enforcing the 15 s hard cap (TEST ONLY).
+ *
+ * Pass 0 to restore CONFIG_BJQ_HAL_SOLENOID_MAX_ON_MS. Any value above 15000 ms is clamped to 15000 ms.
+ *
+ * @param[in] max_ms Desired test watchdog timeout in milliseconds (0 resets to Kconfig default).
+ *
+ * @return Effective watchdog timeout in milliseconds after applying the 15000 ms hard ceiling.
+ */
+uint32_t bjq_lock_hal_test_set_solenoid_max_ms(uint32_t max_ms);
+
+/**
+ * @brief Query the currently effective HAL solenoid watchdog timeout in milliseconds (TEST ONLY).
+ *
+ * @return Active watchdog clamp duration in milliseconds (always <= 15000 ms).
+ */
+uint32_t bjq_lock_hal_test_get_solenoid_max_ms(void);
+#endif
 
 #ifdef __cplusplus
 }

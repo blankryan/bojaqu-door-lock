@@ -64,6 +64,18 @@ typedef struct {
 typedef esp_err_t (*bjq_ota_selftest_cb_t)(void *user_ctx);
 
 /**
+ * @brief Optional callback queried by the OTA safety gate to check external reboot blockers.
+ *
+ * Return true when an external activity (such as an active WebRTC intercom call) must defer
+ * an OTA reboot; return false when no external blocker is active.
+ *
+ * @param[in] user_ctx User context registered via bjq_ota_svc_register_reboot_blocker_cb().
+ *
+ * @return True if OTA reboot must be deferred, false otherwise.
+ */
+typedef bool (*bjq_ota_reboot_blocker_cb_t)(void *user_ctx);
+
+/**
  * @brief Configuration options for the OTA service.
  */
 typedef struct {
@@ -159,6 +171,21 @@ esp_err_t bjq_ota_svc_confirm_update(bool accept);
  *      - ESP_ERR_INVALID_STATE if not initialized
  */
 esp_err_t bjq_ota_svc_register_selftest_cb(bjq_ota_selftest_cb_t cb, void *user_ctx);
+
+/**
+ * @brief Register an optional callback indicating whether an external activity blocks OTA reboot.
+ *
+ * Decouples @c bjq_ota_svc from @c bjq_media_svc so active WebRTC calls defer OTA reboots
+ * without introducing a circular component dependency.
+ *
+ * @param[in] cb       Reboot blocker callback function (may be NULL to clear).
+ * @param[in] user_ctx Opaque pointer passed to @p cb.
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_ERR_INVALID_STATE if not initialized
+ */
+esp_err_t bjq_ota_svc_register_reboot_blocker_cb(bjq_ota_reboot_blocker_cb_t cb, void *user_ctx);
 
 /**
  * @brief Evaluate post-boot OTA self-test checks and confirm or roll back the running image.

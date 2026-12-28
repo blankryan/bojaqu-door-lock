@@ -1,0 +1,4 @@
+[wokwi]
+version = 1
+firmware = '../build-outputs/test/flasher_args.json'
+elf = '../build-outputs/test/bojaqu-door-lock-tests.elf'

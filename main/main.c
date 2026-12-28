@@ -64,6 +64,12 @@ static void app_webrtc_recv_cb(const char *payload, size_t payload_len, void *us
     }
 }
 
+static bool app_ota_reboot_blocker_cb(void *user_ctx)
+{
+    (void)user_ctx;
+    return bjq_media_svc_is_intercom_active();
+}
+
 static esp_err_t app_ota_selftest_cb(void *user_ctx)
 {
     (void)user_ctx;
@@ -147,6 +153,7 @@ void app_main(void)
     /* 5. Safety-Gated OTA Service & Post-Boot Rollback Self-Test */
     ESP_ERROR_CHECK(bjq_ota_svc_init(NULL));
     ESP_ERROR_CHECK(bjq_ota_svc_register_selftest_cb(app_ota_selftest_cb, NULL));
+    ESP_ERROR_CHECK(bjq_ota_svc_register_reboot_blocker_cb(app_ota_reboot_blocker_cb, NULL));
     ESP_ERROR_CHECK(bjq_ota_svc_start());
 
     ESP_LOGI(TAG, "All door-lock services started (state=%s)", bjq_lock_state_name(bjq_lock_core_get_state()));
